@@ -251,6 +251,10 @@ pub fn build_router(state: AppState) -> Router {
             post(api::admin_sync_ldap_handler),
         )
         .route(
+            "/api/v1/admin/ldap/users",
+            get(api::admin_list_ldap_users_handler),
+        )
+        .route(
             "/api/v1/admin/sessions",
             get(api::admin_list_sessions_handler),
         )

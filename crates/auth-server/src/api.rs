@@ -2688,6 +2688,112 @@ pub async fn admin_sync_ldap_handler(
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct LdapUsersPageQuery {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PaginatedUsers {
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub items: Vec<UserView>,
+}
+
+/// `GET /api/v1/admin/ldap/users?page=1&page_size=15&q=...`
+pub async fn admin_list_ldap_users_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<LdapUsersPageQuery>,
+) -> Result<Json<PaginatedUsers>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let page_size = query.page_size.unwrap_or(15).clamp(5, 100);
+    let kw = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
+
+    let total: i64 = if let Some(ref pattern) = kw {
+        sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM ca_users
+            WHERE auth_source = 'ldap'
+              AND (username LIKE ? OR display_name LIKE ? OR COALESCE(email, '') LIKE ? OR COALESCE(ldap_dn, '') LIKE ?)
+            "#,
+        )
+        .bind(pattern)
+        .bind(pattern)
+        .bind(pattern)
+        .bind(pattern)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(db_err)?
+    } else {
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_users WHERE auth_source = 'ldap'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?
+    };
+
+    let total_pages = ((total + page_size - 1) / page_size).max(1);
+    let page = query.page.unwrap_or(1).max(1).min(total_pages);
+    let offset = (page - 1) * page_size;
+
+    let ids: Vec<String> = if let Some(ref pattern) = kw {
+        sqlx::query_scalar(
+            r#"
+            SELECT id FROM ca_users
+            WHERE auth_source = 'ldap'
+              AND (username LIKE ? OR display_name LIKE ? OR COALESCE(email, '') LIKE ? OR COALESCE(ldap_dn, '') LIKE ?)
+            ORDER BY username COLLATE NOCASE ASC, created_at DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(pattern)
+        .bind(pattern)
+        .bind(pattern)
+        .bind(pattern)
+        .bind(page_size)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_err)?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            SELECT id FROM ca_users
+            WHERE auth_source = 'ldap'
+            ORDER BY username COLLATE NOCASE ASC, created_at DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(page_size)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_err)?
+    };
+
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(u) = load_user_with_claims(&state.pool, &id).await? {
+            items.push(u);
+        }
+    }
+
+    Ok(Json(PaginatedUsers {
+        total,
+        page,
+        page_size,
+        items,
+    }))
+}
+
 // --- Active SSO Sessions & Audit Logs ---
 
 pub async fn admin_list_sessions_handler(

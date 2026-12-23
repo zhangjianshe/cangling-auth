@@ -9,6 +9,8 @@
     auditPage: 1,
     auditOutcome: '',
     userSearch: '',
+    ldapSubTab: 'config',
+    ldapUserPage: 1,
     ldapUserSearch: '',
     ldapBannerMsg: '',
     ldapBannerErr: false,
@@ -1566,35 +1568,39 @@
     });
   }
 
-  /* Tab 5: LDAP / AD Federation */
+  /* Tab 5: LDAP / AD Federation (Sub-tabs: 1. LDAP连接配置  2. LDAP账号 [15/page]) */
   async function renderLdapSettings(stage) {
-    const [cfg, orgs, roles, allUsers] = await Promise.all([
+    const LDAP_PAGE_SIZE = 15;
+    const [cfg, orgs, roles, ldapPage] = await Promise.all([
       apiFetch('/api/v1/admin/ldap'),
       apiFetch('/api/v1/admin/organizations'),
       apiFetch('/api/v1/admin/roles'),
-      apiFetch('/api/v1/admin/users'),
+      apiFetch(
+        `/api/v1/admin/ldap/users?page=${state.ldapUserPage}&page_size=${LDAP_PAGE_SIZE}&q=${encodeURIComponent(state.ldapUserSearch)}`
+      ),
     ]);
-
-    const kw = (state.ldapUserSearch || '').trim().toLowerCase();
-    const allLdapUsers = allUsers.filter((u) => u.auth_source === 'ldap');
-    const ldapUsers = kw
-      ? allLdapUsers.filter(
-          (u) =>
-            (u.username && u.username.toLowerCase().includes(kw)) ||
-            (u.display_name && u.display_name.toLowerCase().includes(kw)) ||
-            (u.email && u.email.toLowerCase().includes(kw)) ||
-            (u.ldap_dn && u.ldap_dn.toLowerCase().includes(kw))
-        )
-      : allLdapUsers;
+    state.ldapUserPage = ldapPage.page;
+    const totalPages = Math.max(1, Math.ceil(ldapPage.total / ldapPage.page_size));
+    const isConfigTab = state.ldapSubTab !== 'users';
 
     const bannerCls = state.ldapBannerMsg
       ? `alert-box ${state.ldapBannerErr ? 'alert-error' : 'alert-ok'}`
       : 'hidden';
 
-    stage.innerHTML = `
+    const tabBarHtml = `
+      <div class="subtab-bar">
+        <button class="subtab-btn ${isConfigTab ? 'active' : ''}" data-subtab="config" type="button">LDAP 连接配置</button>
+        <button class="subtab-btn ${!isConfigTab ? 'active' : ''}" data-subtab="users" type="button">
+          <span>LDAP 账号</span>
+          <span class="subtab-count">${ldapPage.total}</span>
+        </button>
+      </div>
+    `;
+
+    const configPanelHtml = `
       <section class="anat-panel">
         <div class="panel-head">
-          <h2 class="panel-title">上游 LDAP / Active Directory 联合身份源</h2>
+          <h2 class="panel-title">LDAP 连接配置</h2>
           <div class="panel-actions">
             <button class="btn" id="btn-ldap-sync" type="button">从 LDAP 源同步</button>
             <button class="btn" id="btn-ldap-test" type="button">测试连接与检索</button>
@@ -1670,17 +1676,20 @@
           </div>
         </div>
       </section>
+    `;
 
+    const usersPanelHtml = `
       <section class="anat-panel">
         <div class="panel-head">
-          <h2 class="panel-title">LDAP 目录账号 (${ldapUsers.length}${kw ? ` / 共 ${allLdapUsers.length}` : ''})</h2>
+          <h2 class="panel-title">LDAP 账号 (共 ${ldapPage.total} 个)</h2>
           <div class="panel-actions">
-            <input id="inp-ldap-user-q" class="input" style="width:210px;height:31px;" placeholder="筛选用户名 / 姓名 / 邮箱 / DN" value="${esc(state.ldapUserSearch)}" />
-            <button class="btn" id="btn-ldap-user-filter" type="button">筛选</button>
+            <input id="inp-ldap-user-q" class="input" style="width:220px;height:31px;" placeholder="搜索用户名 / 姓名 / 邮箱 / DN" value="${esc(state.ldapUserSearch)}" />
+            <button class="btn" id="btn-ldap-user-filter" type="button">查询</button>
             <button class="btn" id="btn-ldap-sync-2" type="button">从 LDAP 源同步</button>
             <button class="btn btn-primary" id="btn-ldap-new-user" type="button">+ 新建 LDAP 账号</button>
           </div>
         </div>
+        <div id="ldap-users-banner" class="${bannerCls}" style="margin-bottom:14px;">${esc(state.ldapBannerMsg)}</div>
         <div class="table-wrap">
           <table class="anat-table">
             <thead>
@@ -1696,13 +1705,13 @@
             </thead>
             <tbody>
               ${
-                ldapUsers.length === 0
+                ldapPage.items.length === 0
                   ? `<tr><td colspan="7" style="color:var(--ink-3);">${
-                      allLdapUsers.length === 0
-                        ? '尚未同步任何 LDAP 账号，请点击右上角「从 LDAP 源同步」或「+ 新建 LDAP 账号」。'
-                        : '没有匹配当前筛选条件的 LDAP 账号。'
+                      state.ldapUserSearch
+                        ? '没有匹配当前查询条件的 LDAP 账号。'
+                        : '尚未同步任何 LDAP 账号，请点击右上角「从 LDAP 源同步」或「+ 新建 LDAP 账号」。'
                     }</td></tr>`
-                  : ldapUsers
+                  : ldapPage.items
                       .map(
                         (u) => `<tr>
                           <td>
@@ -1732,92 +1741,37 @@
             </tbody>
           </table>
         </div>
+        <div class="pager-bar">
+          <span style="font-size:12px;color:var(--ink-2);">第 ${ldapPage.page} / ${totalPages} 页 · 每页 ${ldapPage.page_size} 个 (共 ${ldapPage.total} 个)</span>
+          <div class="pager-btns">${buildCompactPagerHtml(ldapPage.page, totalPages)}</div>
+        </div>
       </section>
     `;
 
-    const collectFormValues = () => ({
-      enabled: document.getElementById('ldap-enabled').value === 'true',
-      url: document.getElementById('ldap-url').value,
-      base_dn: document.getElementById('ldap-basedn').value,
-      search_pattern: document.getElementById('ldap-filter').value,
-      manager_dn: document.getElementById('ldap-mgr-dn').value,
-      manager_password: document.getElementById('ldap-mgr-pwd').value || null,
-      clear_manager_password: false,
-      default_role: document.getElementById('ldap-role').value,
-      admin_group_dn: document.getElementById('ldap-admin-grp').value,
-      default_org_id: document.getElementById('ldap-org').value,
-      user_ou_dn: document.getElementById('ldap-user-ou').value,
-      user_rdn_attr: document.getElementById('ldap-user-rdn').value,
-      skip_tls_verify: document.getElementById('ldap-skip-tls').checked,
+    stage.innerHTML = tabBarHtml + (isConfigTab ? configPanelHtml : usersPanelHtml);
+
+    stage.querySelectorAll('.subtab-btn').forEach((btn) => {
+      btn.onclick = () => {
+        if (state.ldapSubTab === btn.dataset.subtab) return;
+        state.ldapSubTab = btn.dataset.subtab;
+        state.ldapBannerMsg = '';
+        state.ldapBannerErr = false;
+        renderLdapSettings(stage);
+      };
     });
 
-    document.getElementById('btn-ldap-save').onclick = async () => {
-      await apiFetch('/api/v1/admin/ldap', {
-        method: 'PUT',
-        json: collectFormValues(),
-      });
-      state.ldapBannerMsg = '';
-      state.ldapBannerErr = false;
-      showNotice('已保存', 'LDAP 联合身份源配置已持久化至 SQLite 并即时热生效。');
-      renderLdapSettings(stage);
-    };
-
-    document.getElementById('btn-ldap-test').onclick = async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      const box = document.getElementById('ldap-probe-box');
-      box.className = 'alert-box';
-      box.textContent = '正在探测 LDAP 目录连接…';
-      box.classList.remove('hidden');
-      try {
-        const fv = collectFormValues();
-        const res = await apiFetch('/api/v1/admin/ldap/test', {
-          method: 'POST',
-          json: {
-            url: fv.url,
-            base_dn: fv.base_dn,
-            search_pattern: fv.search_pattern,
-            manager_dn: fv.manager_dn,
-            manager_password: fv.manager_password,
-            skip_tls_verify: fv.skip_tls_verify,
-            test_username: document.getElementById('ldap-probe-user').value || null,
-          },
-        });
-        state.ldapBannerMsg = res.message;
-        state.ldapBannerErr = false;
-        box.className = 'alert-box alert-ok';
-        box.textContent = res.message;
-      } catch (err) {
-        state.ldapBannerMsg = `连接失败：${err.message}`;
-        state.ldapBannerErr = true;
-        box.className = 'alert-box alert-error';
-        box.textContent = state.ldapBannerMsg;
-      } finally {
-        btn.disabled = false;
-      }
-    };
-
-    const runLdapSync = async (triggerBtn) => {
+    const runLdapSync = async (triggerBtn, syncPayload, bannerId) => {
       triggerBtn.disabled = true;
-      const box = document.getElementById('ldap-probe-box');
-      box.className = 'alert-box';
-      box.textContent = '正在从上游 LDAP 目录批量同步账号…';
-      box.classList.remove('hidden');
+      const box = document.getElementById(bannerId);
+      if (box) {
+        box.className = 'alert-box';
+        box.textContent = '正在从上游 LDAP 目录批量同步账号…';
+        box.classList.remove('hidden');
+      }
       try {
-        const fv = collectFormValues();
         const res = await apiFetch('/api/v1/admin/ldap/sync', {
           method: 'POST',
-          json: {
-            url: fv.url,
-            base_dn: fv.base_dn,
-            search_pattern: fv.search_pattern,
-            manager_dn: fv.manager_dn,
-            manager_password: fv.manager_password,
-            default_role: fv.default_role,
-            admin_group_dn: fv.admin_group_dn,
-            default_org_id: fv.default_org_id,
-            skip_tls_verify: fv.skip_tls_verify,
-          },
+          json: syncPayload,
         });
         const detailSuffix =
           res.skipped_details && res.skipped_details.length > 0
@@ -1829,44 +1783,136 @@
       } catch (err) {
         state.ldapBannerMsg = `同步失败：${err.message}`;
         state.ldapBannerErr = true;
-        box.className = 'alert-box alert-error';
-        box.textContent = state.ldapBannerMsg;
+        if (box) {
+          box.className = 'alert-box alert-error';
+          box.textContent = state.ldapBannerMsg;
+        }
         triggerBtn.disabled = false;
       }
     };
 
-    document.getElementById('btn-ldap-sync').onclick = (e) => runLdapSync(e.currentTarget);
-    document.getElementById('btn-ldap-sync-2').onclick = (e) => runLdapSync(e.currentTarget);
+    if (isConfigTab) {
+      const collectFormValues = () => ({
+        enabled: document.getElementById('ldap-enabled').value === 'true',
+        url: document.getElementById('ldap-url').value,
+        base_dn: document.getElementById('ldap-basedn').value,
+        search_pattern: document.getElementById('ldap-filter').value,
+        manager_dn: document.getElementById('ldap-mgr-dn').value,
+        manager_password: document.getElementById('ldap-mgr-pwd').value || null,
+        clear_manager_password: false,
+        default_role: document.getElementById('ldap-role').value,
+        admin_group_dn: document.getElementById('ldap-admin-grp').value,
+        default_org_id: document.getElementById('ldap-org').value,
+        user_ou_dn: document.getElementById('ldap-user-ou').value,
+        user_rdn_attr: document.getElementById('ldap-user-rdn').value,
+        skip_tls_verify: document.getElementById('ldap-skip-tls').checked,
+      });
 
-    document.getElementById('btn-ldap-user-filter').onclick = () => {
-      state.ldapUserSearch = document.getElementById('inp-ldap-user-q').value.trim();
-      renderLdapSettings(stage);
-    };
-    document.getElementById('inp-ldap-user-q').onkeydown = (e) => {
-      if (e.key === 'Enter') document.getElementById('btn-ldap-user-filter').click();
-    };
+      document.getElementById('btn-ldap-save').onclick = async () => {
+        await apiFetch('/api/v1/admin/ldap', {
+          method: 'PUT',
+          json: collectFormValues(),
+        });
+        state.ldapBannerMsg = '';
+        state.ldapBannerErr = false;
+        showNotice('已保存', 'LDAP 联合身份源配置已持久化至 SQLite 并即时热生效。');
+        renderLdapSettings(stage);
+      };
 
-    document.getElementById('btn-ldap-new-user').onclick = () =>
-      openCreateUserModal(orgs, roles, () => renderLdapSettings(stage), 'ldap', cfg);
+      document.getElementById('btn-ldap-test').onclick = async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        const box = document.getElementById('ldap-probe-box');
+        box.className = 'alert-box';
+        box.textContent = '正在探测 LDAP 目录连接…';
+        box.classList.remove('hidden');
+        try {
+          const fv = collectFormValues();
+          const res = await apiFetch('/api/v1/admin/ldap/test', {
+            method: 'POST',
+            json: {
+              url: fv.url,
+              base_dn: fv.base_dn,
+              search_pattern: fv.search_pattern,
+              manager_dn: fv.manager_dn,
+              manager_password: fv.manager_password,
+              skip_tls_verify: fv.skip_tls_verify,
+              test_username: document.getElementById('ldap-probe-user').value || null,
+            },
+          });
+          state.ldapBannerMsg = res.message;
+          state.ldapBannerErr = false;
+          box.className = 'alert-box alert-ok';
+          box.textContent = res.message;
+        } catch (err) {
+          state.ldapBannerMsg = `连接失败：${err.message}`;
+          state.ldapBannerErr = true;
+          box.className = 'alert-box alert-error';
+          box.textContent = state.ldapBannerMsg;
+        } finally {
+          btn.disabled = false;
+        }
+      };
 
-    stage.querySelectorAll('.btn-ldap-edit').forEach((btn) => {
-      btn.onclick = () => {
-        const u = allLdapUsers.find((x) => x.id === btn.dataset.id);
-        if (u) openEditUserModal(u, orgs, roles, () => renderLdapSettings(stage));
+      document.getElementById('btn-ldap-sync').onclick = (e) => {
+        const fv = collectFormValues();
+        runLdapSync(
+          e.currentTarget,
+          {
+            url: fv.url,
+            base_dn: fv.base_dn,
+            search_pattern: fv.search_pattern,
+            manager_dn: fv.manager_dn,
+            manager_password: fv.manager_password,
+            default_role: fv.default_role,
+            admin_group_dn: fv.admin_group_dn,
+            default_org_id: fv.default_org_id,
+            skip_tls_verify: fv.skip_tls_verify,
+          },
+          'ldap-probe-box'
+        );
       };
-    });
-    stage.querySelectorAll('.btn-ldap-pwd').forEach((btn) => {
-      btn.onclick = () => {
-        const u = allLdapUsers.find((x) => x.id === btn.dataset.id);
-        if (u) openResetPasswordModal(u);
+    } else {
+      document.getElementById('btn-ldap-sync-2').onclick = (e) =>
+        runLdapSync(e.currentTarget, {}, 'ldap-users-banner');
+
+      document.getElementById('btn-ldap-user-filter').onclick = () => {
+        state.ldapUserSearch = document.getElementById('inp-ldap-user-q').value.trim();
+        state.ldapUserPage = 1;
+        renderLdapSettings(stage);
       };
-    });
-    stage.querySelectorAll('.btn-ldap-del').forEach((btn) => {
-      btn.onclick = () => {
-        const u = allLdapUsers.find((x) => x.id === btn.dataset.id);
-        if (u) openDeleteUserModal(u, () => renderLdapSettings(stage));
+      document.getElementById('inp-ldap-user-q').onkeydown = (e) => {
+        if (e.key === 'Enter') document.getElementById('btn-ldap-user-filter').click();
       };
-    });
+
+      document.getElementById('btn-ldap-new-user').onclick = () =>
+        openCreateUserModal(orgs, roles, () => renderLdapSettings(stage), 'ldap', cfg);
+
+      stage.querySelectorAll('.btn-ldap-edit').forEach((btn) => {
+        btn.onclick = () => {
+          const u = ldapPage.items.find((x) => x.id === btn.dataset.id);
+          if (u) openEditUserModal(u, orgs, roles, () => renderLdapSettings(stage));
+        };
+      });
+      stage.querySelectorAll('.btn-ldap-pwd').forEach((btn) => {
+        btn.onclick = () => {
+          const u = ldapPage.items.find((x) => x.id === btn.dataset.id);
+          if (u) openResetPasswordModal(u);
+        };
+      });
+      stage.querySelectorAll('.btn-ldap-del').forEach((btn) => {
+        btn.onclick = () => {
+          const u = ldapPage.items.find((x) => x.id === btn.dataset.id);
+          if (u) openDeleteUserModal(u, () => renderLdapSettings(stage));
+        };
+      });
+      stage.querySelectorAll('.page-btn[data-page]').forEach((btn) => {
+        btn.onclick = () => {
+          state.ldapUserPage = Number(btn.dataset.page);
+          renderLdapSettings(stage);
+        };
+      });
+    }
   }
 
   /* Tab 6: Signing Keys (JWKS & Zero-Downtime Rotation) */
