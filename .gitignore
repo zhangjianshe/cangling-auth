@@ -10,3 +10,7 @@
 /runtime-data/
 .DS_Store
 .env
+__pycache__/
+*.py[cod]
+/binaries/
+/artifacts/
