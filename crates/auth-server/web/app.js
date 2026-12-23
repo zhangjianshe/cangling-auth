@@ -9,6 +9,9 @@
     auditPage: 1,
     auditOutcome: '',
     userSearch: '',
+    ldapUserSearch: '',
+    ldapBannerMsg: '',
+    ldapBannerErr: false,
     sandboxResult: null,
   };
 
@@ -635,19 +638,23 @@
 
   /* Tab 2: Users & Organizations */
   async function renderUsersAndOrgs(stage) {
-    const [users, orgs, roles] = await Promise.all([
+    const [users, orgs, roles, ldapCfg] = await Promise.all([
       apiFetch(`/api/v1/admin/users?q=${encodeURIComponent(state.userSearch)}`),
       apiFetch('/api/v1/admin/organizations'),
       apiFetch('/api/v1/admin/roles'),
+      apiFetch('/api/v1/admin/ldap'),
     ]);
+    const hasLdap = Boolean(ldapCfg && ldapCfg.url);
 
     stage.innerHTML = `
       <section class="anat-panel">
         <div class="panel-head">
           <h2 class="panel-title">用户管理 (${users.length})</h2>
           <div class="panel-actions">
-            <input id="inp-user-search" class="input" style="width:210px;height:31px;" placeholder="搜索用户名 / 姓名 / 邮箱" value="${esc(state.userSearch)}" />
+            <input id="inp-user-search" class="input" style="width:200px;height:31px;" placeholder="搜索用户名 / 姓名 / 邮箱" value="${esc(state.userSearch)}" />
             <button class="btn" id="btn-user-search" type="button">查询</button>
+            ${hasLdap ? '<button class="btn" id="btn-users-sync-ldap" type="button">从 LDAP 源同步</button>' : ''}
+            ${hasLdap ? '<button class="btn" id="btn-new-ldap-user" type="button">+ 新建 LDAP 账号</button>' : ''}
             <button class="btn btn-primary" id="btn-new-user" type="button">+ 新建本地用户</button>
           </div>
         </div>
@@ -672,10 +679,11 @@
                     <td>
                       <div style="font-weight:650;">${esc(u.username)}</div>
                       <div class="mono" style="font-size:11px;color:var(--ink-3);">${esc(u.id)}</div>
+                      ${u.ldap_dn ? `<div class="mono" style="font-size:11px;color:var(--ink-2);" title="${esc(u.ldap_dn)}">DN: ${esc(u.ldap_dn)}</div>` : ''}
                     </td>
                     <td>
                       <div>${esc(u.display_name || '—')}</div>
-                      <div class="mono" style="font-size:11.5px;color:var(--ink-2);">${esc(u.email || '—')}</div>
+                      <div class="mono" style="font-size:11.5px;color:var(--ink-2);">${esc(u.email || '—')}${u.phone ? ` · ${esc(u.phone)}` : ''}</div>
                     </td>
                     <td><span class="badge ${u.auth_source === 'ldap' ? 'badge-info' : ''}">${esc(u.auth_source.toUpperCase())}</span></td>
                     <td>${esc(u.org_name || u.org_id || '—')}</td>
@@ -685,8 +693,8 @@
                     <td>
                       <div style="display:flex;gap:5px;">
                         <button class="btn btn-sm btn-edit-user" data-id="${esc(u.id)}" type="button">编辑</button>
-                        ${u.auth_source === 'local' ? `<button class="btn btn-sm btn-pwd-user" data-id="${esc(u.id)}" data-name="${esc(u.username)}" type="button">重置密码</button>` : ''}
-                        ${u.id !== state.me.user.id ? `<button class="btn btn-sm btn-danger btn-del-user" data-id="${esc(u.id)}" data-name="${esc(u.username)}" type="button">删除</button>` : ''}
+                        <button class="btn btn-sm btn-pwd-user" data-id="${esc(u.id)}" type="button">重置密码</button>
+                        ${u.id !== state.me.user.id ? `<button class="btn btn-sm btn-danger btn-del-user" data-id="${esc(u.id)}" type="button">删除</button>` : ''}
                       </div>
                     </td>
                   </tr>`
@@ -738,7 +746,32 @@
       if (e.key === 'Enter') document.getElementById('btn-user-search').click();
     };
 
-    document.getElementById('btn-new-user').onclick = () => openCreateUserModal(orgs, roles, () => renderUsersAndOrgs(stage));
+    document.getElementById('btn-new-user').onclick = () =>
+      openCreateUserModal(orgs, roles, () => renderUsersAndOrgs(stage), 'local', ldapCfg);
+    const btnNewLdapUser = document.getElementById('btn-new-ldap-user');
+    if (btnNewLdapUser) {
+      btnNewLdapUser.onclick = () =>
+        openCreateUserModal(orgs, roles, () => renderUsersAndOrgs(stage), 'ldap', ldapCfg);
+    }
+    const btnUsersSyncLdap = document.getElementById('btn-users-sync-ldap');
+    if (btnUsersSyncLdap) {
+      btnUsersSyncLdap.onclick = async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        const origText = b.textContent;
+        b.textContent = '同步中…';
+        try {
+          const res = await apiFetch('/api/v1/admin/ldap/sync', { method: 'POST', json: {} });
+          await renderUsersAndOrgs(stage);
+          showNotice('LDAP 同步完成', res.message);
+        } catch (err) {
+          b.disabled = false;
+          b.textContent = origText;
+          showNotice('LDAP 同步失败', err.message);
+        }
+      };
+    }
+
     stage.querySelectorAll('.btn-edit-user').forEach((btn) => {
       btn.onclick = () => {
         const u = users.find((x) => x.id === btn.dataset.id);
@@ -746,14 +779,16 @@
       };
     });
     stage.querySelectorAll('.btn-pwd-user').forEach((btn) => {
-      btn.onclick = () => openResetPasswordModal(btn.dataset.id, btn.dataset.name);
+      btn.onclick = () => {
+        const u = users.find((x) => x.id === btn.dataset.id);
+        if (u) openResetPasswordModal(u);
+      };
     });
     stage.querySelectorAll('.btn-del-user').forEach((btn) => {
-      btn.onclick = () =>
-        confirmAction('删除用户', `确认永久删除用户 "${btn.dataset.name}" 及其关联会话与令牌吗？`, async () => {
-          await apiFetch(`/api/v1/admin/users/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
-          await renderUsersAndOrgs(stage);
-        });
+      btn.onclick = () => {
+        const u = users.find((x) => x.id === btn.dataset.id);
+        if (u) openDeleteUserModal(u, () => renderUsersAndOrgs(stage));
+      };
     });
 
     document.getElementById('btn-new-org').onclick = () => {
@@ -797,26 +832,38 @@
     });
   }
 
-  function openCreateUserModal(orgs, roles, onSaved) {
+  function openCreateUserModal(orgs, roles, onSaved, defaultSource = 'local', ldapCfg = null) {
+    const isLdapDefault = defaultSource === 'ldap';
+    const defOrg = (isLdapDefault && ldapCfg && ldapCfg.default_org_id) || 'org-cangling';
+    const defRole = (isLdapDefault && ldapCfg && ldapCfg.default_role) || 'viewer';
+
     showDialog({
-      title: '新建本地账号',
+      title: isLdapDefault ? '新建 LDAP 目录账号' : '新建账号',
       bodyHtml: `
         <div class="field-grid">
-          <div class="field"><label>登录用户名</label><input id="m-u-name" class="input mono" placeholder="如 zhangsan" /></div>
-          <div class="field"><label>初始密码 (至少 8 位)</label><input id="m-u-pwd" class="input" type="password" placeholder="至少 8 位字符" /></div>
-          <div class="field"><label>显示姓名</label><input id="m-u-disp" class="input" placeholder="如 张三" /></div>
-          <div class="field"><label>电子邮箱</label><input id="m-u-mail" class="input" placeholder="zhangsan@cangling.cn" /></div>
           <div class="field full">
+            <label>账号存储源</label>
+            <select id="m-u-source" class="input">
+              <option value="local" ${!isLdapDefault ? 'selected' : ''}>本地 SQLite 账号 (Argon2id 密码哈希落库)</option>
+              <option value="ldap" ${isLdapDefault ? 'selected' : ''}>LDAP 企业目录账号 (实时写入上游 LDAP 目录并建立统一身份映射)</option>
+            </select>
+          </div>
+          <div class="field"><label>登录用户名 (uid / cn)</label><input id="m-u-name" class="input mono" placeholder="如 zhangsan" /></div>
+          <div class="field"><label>初始密码 (至少 8 位)</label><input id="m-u-pwd" class="input" type="password" placeholder="至少 8 位字符" /></div>
+          <div class="field"><label>显示姓名 (displayName)</label><input id="m-u-disp" class="input" placeholder="如 张三" /></div>
+          <div class="field"><label>电子邮箱 (mail)</label><input id="m-u-mail" class="input" placeholder="zhangsan@cangling.cn" /></div>
+          <div class="field"><label>联系电话 (telephoneNumber，可选)</label><input id="m-u-phone" class="input mono" placeholder="如 13800000000" /></div>
+          <div class="field">
             <label>所属组织</label>
             <select id="m-u-org" class="input">
               <option value="">(无组织)</option>
-              ${orgs.map((o) => `<option value="${esc(o.id)}" ${o.id === 'org-cangling' ? 'selected' : ''}>${esc(o.name)} (${esc(o.slug)})</option>`).join('')}
+              ${orgs.map((o) => `<option value="${esc(o.id)}" ${o.id === defOrg ? 'selected' : ''}>${esc(o.name)} (${esc(o.slug)})</option>`).join('')}
             </select>
           </div>
           <div class="field full">
             <label>分配角色</label>
             <div style="display:flex;flex-wrap:wrap;gap:12px;padding:6px 0;">
-              ${roles.map((r) => `<label style="font-weight:400;display:flex;align-items:center;gap:5px;"><input type="checkbox" class="m-u-role" value="${esc(r.name)}" ${r.name === 'viewer' ? 'checked' : ''}/> <span class="mono">${esc(r.name)}</span></label>`).join('')}
+              ${roles.map((r) => `<label style="font-weight:400;display:flex;align-items:center;gap:5px;"><input type="checkbox" class="m-u-role" value="${esc(r.name)}" ${r.name === defRole ? 'checked' : ''}/> <span class="mono">${esc(r.name)}</span></label>`).join('')}
             </div>
           </div>
         </div>
@@ -824,19 +871,22 @@
       buttons: [
         { label: '取消', onClick: closeModal },
         {
-          label: '创建用户',
+          label: '创建账号',
           primary: true,
           onClick: async (btn) => {
             btn.disabled = true;
             try {
               const selectedRoles = Array.from(document.querySelectorAll('.m-u-role:checked')).map((el) => el.value);
+              const auth_source = document.getElementById('m-u-source').value;
               await apiFetch('/api/v1/admin/users', {
                 method: 'POST',
                 json: {
+                  auth_source,
                   username: document.getElementById('m-u-name').value,
                   password: document.getElementById('m-u-pwd').value,
                   display_name: document.getElementById('m-u-disp').value,
                   email: document.getElementById('m-u-mail').value,
+                  phone: document.getElementById('m-u-phone').value,
                   org_id: document.getElementById('m-u-org').value || null,
                   roles: selectedRoles,
                 },
@@ -854,12 +904,22 @@
   }
 
   function openEditUserModal(u, orgs, roles, onSaved) {
+    const isLdap = u.auth_source === 'ldap';
     showDialog({
-      title: `编辑用户 · ${u.username}`,
+      title: `编辑${isLdap ? ' LDAP 目录' : '本地'}账号 · ${u.username}`,
       bodyHtml: `
         <div class="field-grid">
-          <div class="field"><label>显示姓名</label><input id="m-eu-disp" class="input" value="${esc(u.display_name)}" /></div>
-          <div class="field"><label>电子邮箱</label><input id="m-eu-mail" class="input" value="${esc(u.email || '')}" /></div>
+          ${
+            isLdap
+              ? `<div class="field full">
+                   <label>上游 LDAP 目录条目 DN</label>
+                   <input class="input mono" value="${esc(u.ldap_dn || '自动按用户名解析')}" disabled />
+                 </div>`
+              : ''
+          }
+          <div class="field"><label>显示姓名${isLdap ? ' (displayName)' : ''}</label><input id="m-eu-disp" class="input" value="${esc(u.display_name)}" /></div>
+          <div class="field"><label>电子邮箱${isLdap ? ' (mail)' : ''}</label><input id="m-eu-mail" class="input" value="${esc(u.email || '')}" /></div>
+          <div class="field"><label>联系电话${isLdap ? ' (telephoneNumber)' : ''}</label><input id="m-eu-phone" class="input mono" value="${esc(u.phone || '')}" /></div>
           <div class="field">
             <label>所属组织</label>
             <select id="m-eu-org" class="input">
@@ -880,6 +940,16 @@
               ${roles.map((r) => `<label style="font-weight:400;display:flex;align-items:center;gap:5px;"><input type="checkbox" class="m-eu-role" value="${esc(r.name)}" ${u.roles.includes(r.name) ? 'checked' : ''}/> <span class="mono">${esc(r.name)}</span></label>`).join('')}
             </div>
           </div>
+          ${
+            isLdap
+              ? `<div class="field full">
+                   <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
+                     <input type="checkbox" id="m-eu-sync-ldap" checked />
+                     <span>同步将姓名、邮箱与电话写回上游 LDAP 目录服务器</span>
+                   </label>
+                 </div>`
+              : ''
+          }
         </div>
       `,
       buttons: [
@@ -891,16 +961,18 @@
             btn.disabled = true;
             try {
               const selectedRoles = Array.from(document.querySelectorAll('.m-eu-role:checked')).map((el) => el.value);
+              const syncEl = document.getElementById('m-eu-sync-ldap');
               await apiFetch(`/api/v1/admin/users/${encodeURIComponent(u.id)}`, {
                 method: 'PUT',
                 json: {
                   display_name: document.getElementById('m-eu-disp').value,
                   email: document.getElementById('m-eu-mail').value,
                   email_verified: true,
-                  phone: u.phone,
+                  phone: document.getElementById('m-eu-phone').value,
                   org_id: document.getElementById('m-eu-org').value || null,
                   status: document.getElementById('m-eu-status').value,
                   roles: selectedRoles,
+                  sync_to_ldap: syncEl ? syncEl.checked : true,
                 },
               });
               closeModal();
@@ -915,13 +987,14 @@
     });
   }
 
-  function openResetPasswordModal(userId, username) {
+  function openResetPasswordModal(u) {
+    const isLdap = u.auth_source === 'ldap';
     showDialog({
-      title: `重置密码 · ${username}`,
+      title: `重置${isLdap ? ' LDAP 目录' : ''}密码 · ${u.username}`,
       bodyHtml: `
         <div class="field">
-          <label>新密码 (Argon2id 哈希落库，至少 8 位)</label>
-          <input id="m-rp-pwd" class="input" type="password" placeholder="输入新密码" />
+          <label>${isLdap ? `新密码 (将直接写回上游 LDAP 条目 ${u.ldap_dn || u.username}，至少 8 位)` : '新密码 (Argon2id 哈希落库，至少 8 位)'}</label>
+          <input id="m-rp-pwd" class="input" type="password" placeholder="输入至少 8 位新密码" />
         </div>
       `,
       buttons: [
@@ -929,13 +1002,67 @@
         {
           label: '确认重置',
           primary: true,
-          onClick: async () => {
-            const new_password = document.getElementById('m-rp-pwd').value;
-            await apiFetch(`/api/v1/admin/users/${encodeURIComponent(userId)}/reset-password`, {
-              method: 'POST',
-              json: { new_password },
-            });
-            showNotice('密码已重置', `用户 ${username} 的登录密码已更新。`);
+          onClick: async (btn) => {
+            btn.disabled = true;
+            try {
+              const new_password = document.getElementById('m-rp-pwd').value;
+              await apiFetch(`/api/v1/admin/users/${encodeURIComponent(u.id)}/reset-password`, {
+                method: 'POST',
+                json: { new_password },
+              });
+              showNotice(
+                '密码已重置',
+                isLdap
+                  ? `已同步更新上游 LDAP 目录账号 ${u.username} 的登录密码。`
+                  : `用户 ${u.username} 的本地登录密码已更新。`
+              );
+            } catch (err) {
+              btn.disabled = false;
+              showNotice('重置失败', err.message);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function openDeleteUserModal(u, onDeleted) {
+    const isLdap = u.auth_source === 'ldap';
+    showDialog({
+      title: `删除${isLdap ? ' LDAP ' : ''}账号 · ${u.username}`,
+      bodyHtml: `
+        <div style="font-size:13.5px;line-height:1.6;margin-bottom:${isLdap ? '12px' : '0'};">
+          确认移除账号 <strong>${esc(u.username)}</strong> 及其关联的本地 SSO 会话与授权令牌吗？
+        </div>
+        ${
+          isLdap
+            ? `<label style="display:flex;align-items:center;gap:7px;cursor:pointer;font-size:13px;color:var(--danger);">
+                 <input type="checkbox" id="m-del-remote-ldap" />
+                 <span>同时从上游 LDAP 目录服务器中永久删除条目 (${esc(u.ldap_dn || u.username)})</span>
+               </label>`
+            : ''
+        }
+      `,
+      buttons: [
+        { label: '取消', onClick: closeModal },
+        {
+          label: '确认删除',
+          danger: true,
+          onClick: async (btn) => {
+            btn.disabled = true;
+            try {
+              const remoteEl = document.getElementById('m-del-remote-ldap');
+              const delRemote = Boolean(remoteEl && remoteEl.checked);
+              await apiFetch(
+                `/api/v1/admin/users/${encodeURIComponent(u.id)}?delete_remote_ldap=${delRemote}`,
+                { method: 'DELETE' }
+              );
+              closeModal();
+              onDeleted();
+            } catch (err) {
+              btn.disabled = false;
+              showNotice('删除失败', err.message);
+            }
           },
         },
       ],
@@ -1441,27 +1568,45 @@
 
   /* Tab 5: LDAP / AD Federation */
   async function renderLdapSettings(stage) {
-    const [cfg, orgs, roles] = await Promise.all([
+    const [cfg, orgs, roles, allUsers] = await Promise.all([
       apiFetch('/api/v1/admin/ldap'),
       apiFetch('/api/v1/admin/organizations'),
       apiFetch('/api/v1/admin/roles'),
+      apiFetch('/api/v1/admin/users'),
     ]);
+
+    const kw = (state.ldapUserSearch || '').trim().toLowerCase();
+    const allLdapUsers = allUsers.filter((u) => u.auth_source === 'ldap');
+    const ldapUsers = kw
+      ? allLdapUsers.filter(
+          (u) =>
+            (u.username && u.username.toLowerCase().includes(kw)) ||
+            (u.display_name && u.display_name.toLowerCase().includes(kw)) ||
+            (u.email && u.email.toLowerCase().includes(kw)) ||
+            (u.ldap_dn && u.ldap_dn.toLowerCase().includes(kw))
+        )
+      : allLdapUsers;
+
+    const bannerCls = state.ldapBannerMsg
+      ? `alert-box ${state.ldapBannerErr ? 'alert-error' : 'alert-ok'}`
+      : 'hidden';
 
     stage.innerHTML = `
       <section class="anat-panel">
         <div class="panel-head">
           <h2 class="panel-title">上游 LDAP / Active Directory 联合身份源</h2>
           <div class="panel-actions">
+            <button class="btn" id="btn-ldap-sync" type="button">从 LDAP 源同步</button>
             <button class="btn" id="btn-ldap-test" type="button">测试连接与检索</button>
             <button class="btn btn-primary" id="btn-ldap-save" type="button">保存配置</button>
           </div>
         </div>
-        <div id="ldap-probe-box" class="hidden" style="margin-bottom:14px;"></div>
+        <div id="ldap-probe-box" class="${bannerCls}" style="margin-bottom:14px;">${esc(state.ldapBannerMsg)}</div>
         <div class="field-grid">
           <div class="field">
             <label>启用 LDAP 联合登录</label>
             <select id="ldap-enabled" class="input">
-              <option value="true" ${cfg.enabled ? 'selected' : ''}>启用 (自动 JIT 同步用户至 SQLite)</option>
+              <option value="true" ${cfg.enabled ? 'selected' : ''}>启用 (支持统一单点登录与目录同步)</option>
               <option value="false" ${!cfg.enabled ? 'selected' : ''}>停用 (仅允许本地 SQLite 账号)</option>
             </select>
           </div>
@@ -1478,15 +1623,27 @@
             <input id="ldap-filter" class="input mono" value="${esc(cfg.search_pattern)}" />
           </div>
           <div class="field">
-            <label>管理绑定 DN (可选，留空匿名检索)</label>
-            <input id="ldap-mgr-dn" class="input mono" value="${esc(cfg.manager_dn)}" placeholder="cn=readonly,dc=cangling,dc=cn" />
+            <label>管理绑定 DN (同步/创建/编辑账号时需具备目录读写权限)</label>
+            <input id="ldap-mgr-dn" class="input mono" value="${esc(cfg.manager_dn)}" placeholder="cn=admin,dc=cangling,dc=cn" />
           </div>
           <div class="field">
             <label>管理绑定密码 ${cfg.has_manager_password ? '(已保存，留空保持不变)' : '(可选)'}</label>
             <input id="ldap-mgr-pwd" class="input" type="password" placeholder="${cfg.has_manager_password ? '•••••••• (留空保持现有口令)' : '输入管理绑定密码'}" />
           </div>
           <div class="field">
-            <label>首次登录默认授予角色</label>
+            <label>新建账号父级 OU DN (可选，留空自动探测 ou=users)</label>
+            <input id="ldap-user-ou" class="input mono" value="${esc(cfg.user_ou_dn || '')}" placeholder="留空自动探测 ou=users,${esc(cfg.base_dn || 'dc=cangling,dc=cn')}" />
+          </div>
+          <div class="field">
+            <label>新建账号 RDN 命名属性</label>
+            <select id="ldap-user-rdn" class="input">
+              <option value="" ${!cfg.user_rdn_attr ? 'selected' : ''}>自动探测目录现有条目惯例 (推荐)</option>
+              <option value="cn" ${cfg.user_rdn_attr === 'cn' ? 'selected' : ''}>cn (如 cn=zhangsan,ou=users,...)</option>
+              <option value="uid" ${cfg.user_rdn_attr === 'uid' ? 'selected' : ''}>uid (如 uid=zhangsan,ou=users,...)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>同步/首次登录默认授予角色</label>
             <select id="ldap-role" class="input">
               ${roles.map((r) => `<option value="${esc(r.name)}" ${cfg.default_role === r.name ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
             </select>
@@ -1513,26 +1670,96 @@
           </div>
         </div>
       </section>
+
+      <section class="anat-panel">
+        <div class="panel-head">
+          <h2 class="panel-title">LDAP 目录账号 (${ldapUsers.length}${kw ? ` / 共 ${allLdapUsers.length}` : ''})</h2>
+          <div class="panel-actions">
+            <input id="inp-ldap-user-q" class="input" style="width:210px;height:31px;" placeholder="筛选用户名 / 姓名 / 邮箱 / DN" value="${esc(state.ldapUserSearch)}" />
+            <button class="btn" id="btn-ldap-user-filter" type="button">筛选</button>
+            <button class="btn" id="btn-ldap-sync-2" type="button">从 LDAP 源同步</button>
+            <button class="btn btn-primary" id="btn-ldap-new-user" type="button">+ 新建 LDAP 账号</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="anat-table">
+            <thead>
+              <tr>
+                <th>用户名 / 目录 DN</th>
+                <th>姓名 &amp; 联系方式</th>
+                <th>所属组织</th>
+                <th>角色 (roles)</th>
+                <th>状态</th>
+                <th>最近登录</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                ldapUsers.length === 0
+                  ? `<tr><td colspan="7" style="color:var(--ink-3);">${
+                      allLdapUsers.length === 0
+                        ? '尚未同步任何 LDAP 账号，请点击右上角「从 LDAP 源同步」或「+ 新建 LDAP 账号」。'
+                        : '没有匹配当前筛选条件的 LDAP 账号。'
+                    }</td></tr>`
+                  : ldapUsers
+                      .map(
+                        (u) => `<tr>
+                          <td>
+                            <div style="font-weight:650;">${esc(u.username)}</div>
+                            <div class="mono" style="font-size:11px;color:var(--ink-2);">${esc(u.ldap_dn || '—')}</div>
+                            <div class="mono" style="font-size:10.5px;color:var(--ink-3);">sub: ${esc(u.id)}</div>
+                          </td>
+                          <td>
+                            <div>${esc(u.display_name || '—')}</div>
+                            <div class="mono" style="font-size:11.5px;color:var(--ink-2);">${esc(u.email || '—')}${u.phone ? ` · ${esc(u.phone)}` : ''}</div>
+                          </td>
+                          <td>${esc(u.org_name || u.org_id || '—')}</td>
+                          <td>${u.roles.map((r) => `<span class="badge ${r === 'admin' ? 'badge-ok' : ''}">${esc(r)}</span>`).join('') || '—'}</td>
+                          <td><span class="badge ${u.status === 'active' ? 'badge-ok' : 'badge-danger'}">${u.status === 'active' ? '正常' : '已停用'}</span></td>
+                          <td class="mono" style="font-size:11.5px;color:var(--ink-2);">${fmtTs(u.last_login_at)}</td>
+                          <td>
+                            <div style="display:flex;gap:5px;">
+                              <button class="btn btn-sm btn-ldap-edit" data-id="${esc(u.id)}" type="button">编辑</button>
+                              <button class="btn btn-sm btn-ldap-pwd" data-id="${esc(u.id)}" type="button">重置密码</button>
+                              ${u.id !== state.me.user.id ? `<button class="btn btn-sm btn-danger btn-ldap-del" data-id="${esc(u.id)}" type="button">删除</button>` : ''}
+                            </div>
+                          </td>
+                        </tr>`
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
     `;
+
+    const collectFormValues = () => ({
+      enabled: document.getElementById('ldap-enabled').value === 'true',
+      url: document.getElementById('ldap-url').value,
+      base_dn: document.getElementById('ldap-basedn').value,
+      search_pattern: document.getElementById('ldap-filter').value,
+      manager_dn: document.getElementById('ldap-mgr-dn').value,
+      manager_password: document.getElementById('ldap-mgr-pwd').value || null,
+      clear_manager_password: false,
+      default_role: document.getElementById('ldap-role').value,
+      admin_group_dn: document.getElementById('ldap-admin-grp').value,
+      default_org_id: document.getElementById('ldap-org').value,
+      user_ou_dn: document.getElementById('ldap-user-ou').value,
+      user_rdn_attr: document.getElementById('ldap-user-rdn').value,
+      skip_tls_verify: document.getElementById('ldap-skip-tls').checked,
+    });
 
     document.getElementById('btn-ldap-save').onclick = async () => {
       await apiFetch('/api/v1/admin/ldap', {
         method: 'PUT',
-        json: {
-          enabled: document.getElementById('ldap-enabled').value === 'true',
-          url: document.getElementById('ldap-url').value,
-          base_dn: document.getElementById('ldap-basedn').value,
-          search_pattern: document.getElementById('ldap-filter').value,
-          manager_dn: document.getElementById('ldap-mgr-dn').value,
-          manager_password: document.getElementById('ldap-mgr-pwd').value || null,
-          clear_manager_password: false,
-          default_role: document.getElementById('ldap-role').value,
-          admin_group_dn: document.getElementById('ldap-admin-grp').value,
-          default_org_id: document.getElementById('ldap-org').value,
-          skip_tls_verify: document.getElementById('ldap-skip-tls').checked,
-        },
+        json: collectFormValues(),
       });
+      state.ldapBannerMsg = '';
+      state.ldapBannerErr = false;
       showNotice('已保存', 'LDAP 联合身份源配置已持久化至 SQLite 并即时热生效。');
+      renderLdapSettings(stage);
     };
 
     document.getElementById('btn-ldap-test').onclick = async (e) => {
@@ -1543,27 +1770,103 @@
       box.textContent = '正在探测 LDAP 目录连接…';
       box.classList.remove('hidden');
       try {
+        const fv = collectFormValues();
         const res = await apiFetch('/api/v1/admin/ldap/test', {
           method: 'POST',
           json: {
-            url: document.getElementById('ldap-url').value,
-            base_dn: document.getElementById('ldap-basedn').value,
-            search_pattern: document.getElementById('ldap-filter').value,
-            manager_dn: document.getElementById('ldap-mgr-dn').value,
-            manager_password: document.getElementById('ldap-mgr-pwd').value || null,
-            skip_tls_verify: document.getElementById('ldap-skip-tls').checked,
+            url: fv.url,
+            base_dn: fv.base_dn,
+            search_pattern: fv.search_pattern,
+            manager_dn: fv.manager_dn,
+            manager_password: fv.manager_password,
+            skip_tls_verify: fv.skip_tls_verify,
             test_username: document.getElementById('ldap-probe-user').value || null,
           },
         });
+        state.ldapBannerMsg = res.message;
+        state.ldapBannerErr = false;
         box.className = 'alert-box alert-ok';
         box.textContent = res.message;
       } catch (err) {
+        state.ldapBannerMsg = `连接失败：${err.message}`;
+        state.ldapBannerErr = true;
         box.className = 'alert-box alert-error';
-        box.textContent = `连接失败：${err.message}`;
+        box.textContent = state.ldapBannerMsg;
       } finally {
         btn.disabled = false;
       }
     };
+
+    const runLdapSync = async (triggerBtn) => {
+      triggerBtn.disabled = true;
+      const box = document.getElementById('ldap-probe-box');
+      box.className = 'alert-box';
+      box.textContent = '正在从上游 LDAP 目录批量同步账号…';
+      box.classList.remove('hidden');
+      try {
+        const fv = collectFormValues();
+        const res = await apiFetch('/api/v1/admin/ldap/sync', {
+          method: 'POST',
+          json: {
+            url: fv.url,
+            base_dn: fv.base_dn,
+            search_pattern: fv.search_pattern,
+            manager_dn: fv.manager_dn,
+            manager_password: fv.manager_password,
+            default_role: fv.default_role,
+            admin_group_dn: fv.admin_group_dn,
+            default_org_id: fv.default_org_id,
+            skip_tls_verify: fv.skip_tls_verify,
+          },
+        });
+        const detailSuffix =
+          res.skipped_details && res.skipped_details.length > 0
+            ? `（跳过明细: ${res.skipped_details.slice(0, 5).join('；')}）`
+            : '';
+        state.ldapBannerMsg = res.message + detailSuffix;
+        state.ldapBannerErr = false;
+        await renderLdapSettings(stage);
+      } catch (err) {
+        state.ldapBannerMsg = `同步失败：${err.message}`;
+        state.ldapBannerErr = true;
+        box.className = 'alert-box alert-error';
+        box.textContent = state.ldapBannerMsg;
+        triggerBtn.disabled = false;
+      }
+    };
+
+    document.getElementById('btn-ldap-sync').onclick = (e) => runLdapSync(e.currentTarget);
+    document.getElementById('btn-ldap-sync-2').onclick = (e) => runLdapSync(e.currentTarget);
+
+    document.getElementById('btn-ldap-user-filter').onclick = () => {
+      state.ldapUserSearch = document.getElementById('inp-ldap-user-q').value.trim();
+      renderLdapSettings(stage);
+    };
+    document.getElementById('inp-ldap-user-q').onkeydown = (e) => {
+      if (e.key === 'Enter') document.getElementById('btn-ldap-user-filter').click();
+    };
+
+    document.getElementById('btn-ldap-new-user').onclick = () =>
+      openCreateUserModal(orgs, roles, () => renderLdapSettings(stage), 'ldap', cfg);
+
+    stage.querySelectorAll('.btn-ldap-edit').forEach((btn) => {
+      btn.onclick = () => {
+        const u = allLdapUsers.find((x) => x.id === btn.dataset.id);
+        if (u) openEditUserModal(u, orgs, roles, () => renderLdapSettings(stage));
+      };
+    });
+    stage.querySelectorAll('.btn-ldap-pwd').forEach((btn) => {
+      btn.onclick = () => {
+        const u = allLdapUsers.find((x) => x.id === btn.dataset.id);
+        if (u) openResetPasswordModal(u);
+      };
+    });
+    stage.querySelectorAll('.btn-ldap-del').forEach((btn) => {
+      btn.onclick = () => {
+        const u = allLdapUsers.find((x) => x.id === btn.dataset.id);
+        if (u) openDeleteUserModal(u, () => renderLdapSettings(stage));
+      };
+    });
   }
 
   /* Tab 6: Signing Keys (JWKS & Zero-Downtime Rotation) */
@@ -1952,7 +2255,8 @@
         <div class="panel-head">
           <h2 class="panel-title">个人身份档案 (${esc(u.username)})</h2>
           <div class="panel-actions">
-            ${u.auth_source === 'local' ? '<button class="btn" id="btn-acc-pwd" type="button">修改登录密码</button>' : '<span class="badge badge-info">LDAP 目录托管账号</span>'}
+            ${u.auth_source === 'ldap' ? '<span class="badge badge-info">LDAP 目录账号</span>' : ''}
+            <button class="btn" id="btn-acc-pwd" type="button">修改登录密码</button>
             <button class="btn btn-primary" id="btn-acc-save" type="button">保存资料</button>
           </div>
         </div>

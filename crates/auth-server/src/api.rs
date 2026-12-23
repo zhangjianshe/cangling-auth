@@ -22,7 +22,9 @@ use crate::{
     },
     ldap::{
         LdapAuthConfig, LdapAuthPublicView, LdapTestResult, authenticate_ldap_user,
-        test_ldap_connection,
+        change_own_ldap_password, create_ldap_directory_user, delete_ldap_directory_user,
+        fetch_all_ldap_users, set_ldap_directory_password, test_ldap_connection,
+        update_ldap_directory_user,
     },
     oidc::revoke_refresh_family,
     state::{
@@ -168,8 +170,12 @@ pub async fn login_handler(
         if ldap_cfg.enabled
             && let Some(ldap_user) =
                 authenticate_ldap_user(&ldap_cfg, login_id, &payload.password).await?
+            && let Some(uid) =
+                match sync_ldap_user_into_db(&state.pool, &ldap_cfg, &ldap_user).await? {
+                    LdapUpsertOutcome::Created(id) | LdapUpsertOutcome::Updated(id) => Some(id),
+                    LdapUpsertOutcome::SkippedLocalConflict => None,
+                }
         {
-            let uid = upsert_ldap_user(&state.pool, &ldap_cfg, &ldap_user).await?;
             authed_user_id = Some(uid);
             amr = "ldap";
         }
@@ -264,17 +270,68 @@ pub async fn login_handler(
     Ok(resp)
 }
 
-async fn upsert_ldap_user(
+enum LdapUpsertOutcome {
+    Created(String),
+    Updated(String),
+    SkippedLocalConflict,
+}
+
+async fn sync_ldap_user_into_db(
     pool: &sqlx::SqlitePool,
     cfg: &LdapAuthConfig,
     ldap_user: &crate::ldap::LdapAuthenticatedUser,
-) -> Result<String, AuthError> {
+) -> Result<LdapUpsertOutcome, AuthError> {
     let now = Utc::now().to_rfc3339();
-    let existing = sqlx::query("SELECT id, status FROM ca_users WHERE username = ? LIMIT 1")
-        .bind(&ldap_user.username)
-        .fetch_optional(pool)
-        .await
-        .map_err(db_err)?;
+    let existing = sqlx::query(
+        "SELECT id, auth_source FROM ca_users WHERE username = ? OR (ldap_dn IS NOT NULL AND ldap_dn = ?) ORDER BY CASE WHEN username = ? THEN 0 ELSE 1 END LIMIT 1",
+    )
+    .bind(&ldap_user.username)
+    .bind(&ldap_user.dn)
+    .bind(&ldap_user.username)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+
+    if let Some(ref r) = existing {
+        let src: String = r.get("auth_source");
+        if src == "local" {
+            return Ok(LdapUpsertOutcome::SkippedLocalConflict);
+        }
+    }
+
+    let current_id: Option<String> = existing.as_ref().map(|r| r.get("id"));
+
+    // Guard against UNIQUE constraint failure when two LDAP entries share an email or collide with a local user's email
+    let safe_email = if let Some(mail) = ldap_user
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let taken_by_other: Option<String> = if let Some(ref cid) = current_id {
+            sqlx::query_scalar(
+                "SELECT id FROM ca_users WHERE email = ? COLLATE NOCASE AND id != ? LIMIT 1",
+            )
+            .bind(mail)
+            .bind(cid)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query_scalar("SELECT id FROM ca_users WHERE email = ? COLLATE NOCASE LIMIT 1")
+                .bind(mail)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?
+        };
+        if taken_by_other.is_some() {
+            None
+        } else {
+            Some(mail)
+        }
+    } else {
+        None
+    };
 
     let org_exists: Option<String> =
         sqlx::query_scalar("SELECT id FROM ca_organizations WHERE id = ?")
@@ -284,50 +341,53 @@ async fn upsert_ldap_user(
             .map_err(db_err)?;
     let org_id = org_exists.as_deref();
 
-    let user_id = if let Some(r) = existing {
-        let id: String = r.get("id");
+    let (user_id, is_created) = if let Some(id) = current_id {
         sqlx::query(
             r#"
             UPDATE ca_users
             SET display_name = COALESCE(?, display_name),
                 email = COALESCE(?, email),
                 email_verified = CASE WHEN ? IS NOT NULL THEN 1 ELSE email_verified END,
+                phone = CASE WHEN (phone IS NULL OR phone = '') AND ? IS NOT NULL THEN ? ELSE phone END,
                 ldap_dn = ?,
                 updated_at = ?
             WHERE id = ?
             "#,
         )
         .bind(ldap_user.display_name.as_deref())
-        .bind(ldap_user.email.as_deref())
-        .bind(ldap_user.email.as_deref())
+        .bind(safe_email)
+        .bind(safe_email)
+        .bind(ldap_user.phone.as_deref())
+        .bind(ldap_user.phone.as_deref())
         .bind(&ldap_user.dn)
         .bind(&now)
         .bind(&id)
         .execute(pool)
         .await
         .map_err(db_err)?;
-        id
+        (id, false)
     } else {
         let id = Uuid::new_v4().to_string();
         sqlx::query(
             r#"
             INSERT INTO ca_users (
-                id, username, email, email_verified, display_name,
+                id, username, email, email_verified, display_name, phone,
                 auth_source, ldap_dn, org_id, status, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, 'ldap', ?, ?, 'active', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'ldap', ?, ?, 'active', ?, ?)
             "#,
         )
         .bind(&id)
         .bind(&ldap_user.username)
-        .bind(ldap_user.email.as_deref())
-        .bind(if ldap_user.email.is_some() { 1 } else { 0 })
+        .bind(safe_email)
+        .bind(if safe_email.is_some() { 1 } else { 0 })
         .bind(
             ldap_user
                 .display_name
                 .as_deref()
                 .unwrap_or(&ldap_user.username),
         )
+        .bind(ldap_user.phone.as_deref().unwrap_or(""))
         .bind(&ldap_user.dn)
         .bind(org_id)
         .bind(&now)
@@ -335,26 +395,34 @@ async fn upsert_ldap_user(
         .execute(pool)
         .await
         .map_err(db_err)?;
-        id
+        (id, true)
     };
 
-    // Ensure configured default_role exists & is assigned
-    let role_exists: Option<String> =
-        sqlx::query_scalar("SELECT name FROM ca_roles WHERE name = ?")
-            .bind(&cfg.default_role)
-            .fetch_optional(pool)
+    // Assign default_role if brand-new user or if existing user currently has 0 roles
+    let role_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_user_roles WHERE user_id = ?")
+            .bind(&user_id)
+            .fetch_one(pool)
             .await
             .map_err(db_err)?;
-    let default_role = role_exists.as_deref().unwrap_or("viewer");
-    sqlx::query(
-        "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
-    )
-    .bind(&user_id)
-    .bind(default_role)
-    .bind(&now)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
+    if is_created || role_count == 0 {
+        let role_exists: Option<String> =
+            sqlx::query_scalar("SELECT name FROM ca_roles WHERE name = ?")
+                .bind(&cfg.default_role)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+        let default_role = role_exists.as_deref().unwrap_or("viewer");
+        sqlx::query(
+            "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&user_id)
+        .bind(default_role)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    }
 
     if ldap_user.is_admin_group {
         sqlx::query(
@@ -367,7 +435,11 @@ async fn upsert_ldap_user(
         .map_err(db_err)?;
     }
 
-    Ok(user_id)
+    if is_created {
+        Ok(LdapUpsertOutcome::Created(user_id))
+    } else {
+        Ok(LdapUpsertOutcome::Updated(user_id))
+    }
 }
 
 /// `POST /api/v1/auth/logout`
@@ -462,17 +534,54 @@ pub async fn update_my_profile_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let phone_clean = payload.phone.unwrap_or_default();
+    let phone_trimmed = phone_clean.trim();
+
+    if let Some(mail) = email_clean {
+        let taken: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM ca_users WHERE email = ? COLLATE NOCASE AND id != ? LIMIT 1",
+        )
+        .bind(mail)
+        .bind(&user.id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(db_err)?;
+        if taken.is_some() {
+            return Err(ApiError(AuthError::Conflict(format!(
+                "电子邮箱 '{mail}' 已被其他账号占用"
+            ))));
+        }
+    }
+
+    let mut next_ldap_dn = user.ldap_dn.clone();
+    if user.auth_source == "ldap" {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        if !ldap_cfg.url.trim().is_empty() && !ldap_cfg.manager_dn.trim().is_empty() {
+            let resolved_dn = update_ldap_directory_user(
+                &ldap_cfg,
+                user.ldap_dn.as_deref(),
+                &user.username,
+                payload.display_name.trim(),
+                email_clean,
+                Some(phone_trimmed),
+            )
+            .await?;
+            next_ldap_dn = Some(resolved_dn);
+        }
+    }
+
     sqlx::query(
         r#"
         UPDATE ca_users
-        SET display_name = ?, email = ?, phone = ?, avatar_url = ?, updated_at = ?
+        SET display_name = ?, email = ?, phone = ?, avatar_url = ?, ldap_dn = ?, updated_at = ?
         WHERE id = ?
         "#,
     )
     .bind(payload.display_name.trim())
     .bind(email_clean)
-    .bind(payload.phone.unwrap_or_default().trim())
+    .bind(phone_trimmed)
     .bind(payload.avatar_url.unwrap_or_default().trim())
+    .bind(next_ldap_dn.as_deref())
     .bind(&now)
     .bind(&user.id)
     .execute(&state.pool)
@@ -498,42 +607,56 @@ pub async fn change_my_password_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (user, current_sid) = require_authenticated_user(&state, &headers).await?;
     let ip = extract_client_ip(&headers);
-    if user.auth_source != "local" {
-        return Err(ApiError(AuthError::Conflict(
-            "该账号由外部 LDAP 目录托管，请联系目录管理员修改密码".into(),
-        )));
-    }
     if payload.new_password.len() < 8 {
         return Err(ApiError(AuthError::InvalidRequest(
             "新密码长度至少需要 8 位字符".into(),
         )));
     }
 
-    let current_hash: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM ca_users WHERE id = ?")
+    if user.auth_source == "ldap" {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        change_own_ldap_password(
+            &ldap_cfg,
+            user.ldap_dn.as_deref(),
+            &user.username,
+            &payload.current_password,
+            &payload.new_password,
+        )
+        .await?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE ca_users SET updated_at = ? WHERE id = ?")
+            .bind(&now)
             .bind(&user.id)
-            .fetch_optional(&state.pool)
+            .execute(&state.pool)
             .await
-            .map_err(db_err)?
-            .flatten();
-    let Some(ref h) = current_hash else {
-        return Err(ApiError(AuthError::Unauthorized("当前密码校验失败".into())));
-    };
-    if !verify_password(&payload.current_password, h) {
-        return Err(ApiError(AuthError::Unauthorized("当前旧密码不正确".into())));
-    }
+            .map_err(db_err)?;
+    } else {
+        let current_hash: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM ca_users WHERE id = ?")
+                .bind(&user.id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(db_err)?
+                .flatten();
+        let Some(ref h) = current_hash else {
+            return Err(ApiError(AuthError::Unauthorized("当前密码校验失败".into())));
+        };
+        if !verify_password(&payload.current_password, h) {
+            return Err(ApiError(AuthError::Unauthorized("当前旧密码不正确".into())));
+        }
 
-    let new_hash = hash_password(&payload.new_password)?;
-    let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE ca_users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?",
-    )
-    .bind(&new_hash)
-    .bind(&now)
-    .bind(&user.id)
-    .execute(&state.pool)
-    .await
-    .map_err(db_err)?;
+        let new_hash = hash_password(&payload.new_password)?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE ca_users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&new_hash)
+        .bind(&now)
+        .bind(&user.id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    }
 
     // Revoke other browser sessions for this user
     if let Some(ref sid) = current_sid {
@@ -866,6 +989,9 @@ pub struct CreateUserPayload {
     pub phone: Option<String>,
     pub org_id: Option<String>,
     pub roles: Option<Vec<String>>,
+    /// `"local"` (default) or `"ldap"` (creates entry in upstream OpenLDAP + syncs into SQLite)
+    #[serde(default)]
+    pub auth_source: Option<String>,
 }
 
 pub async fn admin_create_user_handler(
@@ -876,7 +1002,7 @@ pub async fn admin_create_user_handler(
     let admin = require_admin(&state, &headers).await?;
     let ip = extract_client_ip(&headers);
     let username = payload.username.trim();
-    if username.len() < 2 {
+    if username.chars().count() < 2 {
         return Err(ApiError(AuthError::InvalidRequest(
             "用户名长度至少 2 个字符".into(),
         )));
@@ -886,41 +1012,120 @@ pub async fn admin_create_user_handler(
             "密码长度至少 8 个字符".into(),
         )));
     }
+    let source = payload
+        .auth_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    if !matches!(source, "local" | "ldap") {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "auth_source 仅支持 local 或 ldap".into(),
+        )));
+    }
 
-    let id = Uuid::new_v4().to_string();
-    let pwd_hash = hash_password(&payload.password)?;
-    let now = Utc::now().to_rfc3339();
     let email_clean = payload
         .email
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let phone_raw = payload.phone.unwrap_or_default();
+    let phone_clean = phone_raw.trim();
+
+    // Pre-check uniqueness in SQLite before touching external LDAP directory
+    let dup_user: Option<String> =
+        sqlx::query_scalar("SELECT id FROM ca_users WHERE username = ? LIMIT 1")
+            .bind(username)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+    if dup_user.is_some() {
+        return Err(ApiError(AuthError::Conflict(format!(
+            "用户名 '{username}' 在身份库中已存在"
+        ))));
+    }
+    if let Some(mail) = email_clean {
+        let dup_mail: Option<String> =
+            sqlx::query_scalar("SELECT id FROM ca_users WHERE email = ? COLLATE NOCASE LIMIT 1")
+                .bind(mail)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(db_err)?;
+        if dup_mail.is_some() {
+            return Err(ApiError(AuthError::Conflict(format!(
+                "电子邮箱 '{mail}' 已被其他账号占用"
+            ))));
+        }
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
     let org_clean = payload
         .org_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let (effective_username, pwd_hash, ldap_dn, default_roles) = if source == "ldap" {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        let created_ldap = create_ldap_directory_user(
+            &ldap_cfg,
+            username,
+            &payload.password,
+            payload.display_name.as_deref(),
+            email_clean,
+            Some(phone_clean),
+        )
+        .await?;
+        let def_role = if ldap_cfg.default_role.trim().is_empty() {
+            "viewer".to_string()
+        } else {
+            ldap_cfg.default_role.clone()
+        };
+        (
+            created_ldap.username,
+            None,
+            Some(created_ldap.dn),
+            vec![def_role],
+        )
+    } else {
+        (
+            username.to_string(),
+            Some(hash_password(&payload.password)?),
+            None,
+            vec!["viewer".to_string()],
+        )
+    };
+
+    let disp = payload
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&effective_username);
+
     sqlx::query(
         r#"
         INSERT INTO ca_users (
             id, username, email, email_verified, display_name, phone,
-            password_hash, auth_source, org_id, status, created_at, updated_at
+            password_hash, auth_source, ldap_dn, org_id, status, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'local', ?, 'active', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
         "#,
     )
     .bind(&id)
-    .bind(username)
+    .bind(&effective_username)
     .bind(email_clean)
-    .bind(if payload.email_verified.unwrap_or(true) {
+    .bind(if payload.email_verified.unwrap_or(email_clean.is_some()) {
         1
     } else {
         0
     })
-    .bind(payload.display_name.as_deref().unwrap_or(username).trim())
-    .bind(payload.phone.unwrap_or_default().trim())
-    .bind(&pwd_hash)
+    .bind(disp)
+    .bind(phone_clean)
+    .bind(pwd_hash.as_deref())
+    .bind(source)
+    .bind(ldap_dn.as_deref())
     .bind(org_clean)
     .bind(&now)
     .bind(&now)
@@ -928,7 +1133,10 @@ pub async fn admin_create_user_handler(
     .await
     .map_err(db_err)?;
 
-    let roles = payload.roles.unwrap_or_else(|| vec!["viewer".into()]);
+    let roles = payload
+        .roles
+        .filter(|r| !r.is_empty())
+        .unwrap_or(default_roles);
     for r in &roles {
         sqlx::query(
             "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
@@ -941,15 +1149,26 @@ pub async fn admin_create_user_handler(
         .map_err(db_err)?;
     }
 
+    let event_type = if source == "ldap" {
+        "admin.ldap_user_created"
+    } else {
+        "admin.user_created"
+    };
     write_audit_log(
         &state.pool,
-        "admin.user_created",
+        event_type,
         admin.id.as_deref(),
         &admin.name,
         None,
         &ip,
         "success",
-        json!({ "target_user_id": id, "username": username, "roles": roles }),
+        json!({
+            "target_user_id": id,
+            "username": effective_username,
+            "auth_source": source,
+            "ldap_dn": ldap_dn,
+            "roles": roles
+        }),
     )
     .await;
 
@@ -957,6 +1176,10 @@ pub async fn admin_create_user_handler(
         .await?
         .ok_or_else(|| AuthError::Internal("Created user missing".into()))?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -968,6 +1191,8 @@ pub struct UpdateUserPayload {
     pub org_id: Option<String>,
     pub status: String,
     pub roles: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sync_to_ldap: bool,
 }
 
 pub async fn admin_update_user_handler(
@@ -996,6 +1221,17 @@ pub async fn admin_update_user_handler(
         }
     }
 
+    let existing_row =
+        sqlx::query("SELECT username, auth_source, ldap_dn FROM ca_users WHERE id = ? LIMIT 1")
+            .bind(&user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| AuthError::NotFound("用户不存在".into()))?;
+    let current_username: String = existing_row.get("username");
+    let current_source: String = existing_row.get("auth_source");
+    let current_ldap_dn: Option<String> = existing_row.get("ldap_dn");
+
     let now = Utc::now().to_rfc3339();
     let email_clean = payload
         .email
@@ -1007,19 +1243,53 @@ pub async fn admin_update_user_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let phone_raw = payload.phone.unwrap_or_default();
+    let phone_clean = phone_raw.trim();
+
+    if let Some(mail) = email_clean {
+        let taken: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM ca_users WHERE email = ? COLLATE NOCASE AND id != ? LIMIT 1",
+        )
+        .bind(mail)
+        .bind(&user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(db_err)?;
+        if taken.is_some() {
+            return Err(ApiError(AuthError::Conflict(format!(
+                "电子邮箱 '{mail}' 已被其他账号占用"
+            ))));
+        }
+    }
+
+    let mut next_ldap_dn = current_ldap_dn.clone();
+    if current_source == "ldap" && payload.sync_to_ldap {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        let resolved_dn = update_ldap_directory_user(
+            &ldap_cfg,
+            current_ldap_dn.as_deref(),
+            &current_username,
+            payload.display_name.trim(),
+            email_clean,
+            Some(phone_clean),
+        )
+        .await?;
+        next_ldap_dn = Some(resolved_dn);
+    }
 
     sqlx::query(
         r#"
         UPDATE ca_users
-        SET display_name = ?, email = ?, email_verified = ?, phone = ?, org_id = ?, status = ?, updated_at = ?
+        SET display_name = ?, email = ?, email_verified = ?, phone = ?, org_id = ?, ldap_dn = ?, status = ?, updated_at = ?
         WHERE id = ?
         "#,
     )
     .bind(payload.display_name.trim())
     .bind(email_clean)
     .bind(if payload.email_verified { 1 } else { 0 })
-    .bind(payload.phone.unwrap_or_default().trim())
+    .bind(phone_clean)
     .bind(org_clean)
+    .bind(next_ldap_dn.as_deref())
     .bind(&payload.status)
     .bind(&now)
     .bind(&user_id)
@@ -1059,7 +1329,13 @@ pub async fn admin_update_user_handler(
         None,
         &ip,
         "success",
-        json!({ "target_user_id": user_id, "status": payload.status, "roles": payload.roles }),
+        json!({
+            "target_user_id": user_id,
+            "auth_source": current_source,
+            "ldap_synced": current_source == "ldap" && payload.sync_to_ldap,
+            "status": payload.status,
+            "roles": payload.roles
+        }),
     )
     .await;
 
@@ -1088,15 +1364,44 @@ pub async fn admin_reset_user_password_handler(
         )));
     }
 
-    let pwd_hash = hash_password(&payload.new_password)?;
+    let existing_row =
+        sqlx::query("SELECT username, auth_source, ldap_dn FROM ca_users WHERE id = ? LIMIT 1")
+            .bind(&user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| AuthError::NotFound("用户不存在".into()))?;
+    let username: String = existing_row.get("username");
+    let source: String = existing_row.get("auth_source");
+    let ldap_dn: Option<String> = existing_row.get("ldap_dn");
+
     let now = Utc::now().to_rfc3339();
-    sqlx::query("UPDATE ca_users SET password_hash = ?, updated_at = ? WHERE id = ?")
-        .bind(&pwd_hash)
-        .bind(&now)
-        .bind(&user_id)
-        .execute(&state.pool)
-        .await
-        .map_err(db_err)?;
+    if source == "ldap" {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        let resolved_dn = set_ldap_directory_password(
+            &ldap_cfg,
+            ldap_dn.as_deref(),
+            &username,
+            &payload.new_password,
+        )
+        .await?;
+        sqlx::query("UPDATE ca_users SET ldap_dn = ?, updated_at = ? WHERE id = ?")
+            .bind(&resolved_dn)
+            .bind(&now)
+            .bind(&user_id)
+            .execute(&state.pool)
+            .await
+            .map_err(db_err)?;
+    } else {
+        let pwd_hash = hash_password(&payload.new_password)?;
+        sqlx::query("UPDATE ca_users SET password_hash = ?, updated_at = ? WHERE id = ?")
+            .bind(&pwd_hash)
+            .bind(&now)
+            .bind(&user_id)
+            .execute(&state.pool)
+            .await
+            .map_err(db_err)?;
+    }
 
     write_audit_log(
         &state.pool,
@@ -1106,17 +1411,24 @@ pub async fn admin_reset_user_password_handler(
         None,
         &ip,
         "success",
-        json!({ "target_user_id": user_id }),
+        json!({ "target_user_id": user_id, "auth_source": source }),
     )
     .await;
 
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "auth_source": source })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteUserQuery {
+    #[serde(default)]
+    pub delete_remote_ldap: bool,
 }
 
 pub async fn admin_delete_user_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(user_id): Path<String>,
+    Query(query): Query<DeleteUserQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let admin = require_admin(&state, &headers).await?;
     let ip = extract_client_ip(&headers);
@@ -1125,6 +1437,25 @@ pub async fn admin_delete_user_handler(
             "不能删除当前登录管理员自身".into(),
         )));
     }
+    let existing =
+        sqlx::query("SELECT username, auth_source, ldap_dn FROM ca_users WHERE id = ? LIMIT 1")
+            .bind(&user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+
+    let mut deleted_remote = false;
+    if let Some(ref r) = existing {
+        let source: String = r.get("auth_source");
+        if source == "ldap" && query.delete_remote_ldap {
+            let username: String = r.get("username");
+            let ldap_dn: Option<String> = r.get("ldap_dn");
+            let ldap_cfg = state.ldap_config.read().await.clone();
+            delete_ldap_directory_user(&ldap_cfg, ldap_dn.as_deref(), &username).await?;
+            deleted_remote = true;
+        }
+    }
+
     sqlx::query("DELETE FROM ca_users WHERE id = ?")
         .bind(&user_id)
         .execute(&state.pool)
@@ -1138,10 +1469,12 @@ pub async fn admin_delete_user_handler(
         None,
         &ip,
         "success",
-        json!({ "target_user_id": user_id }),
+        json!({ "target_user_id": user_id, "deleted_remote_ldap": deleted_remote }),
     )
     .await;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(
+        json!({ "ok": true, "deleted_remote_ldap": deleted_remote }),
+    ))
 }
 
 // --- Organizations CRUD ---
@@ -2118,6 +2451,10 @@ pub struct UpdateLdapPayload {
     #[serde(default)]
     pub default_org_id: String,
     #[serde(default)]
+    pub user_ou_dn: String,
+    #[serde(default)]
+    pub user_rdn_attr: String,
+    #[serde(default)]
     pub skip_tls_verify: bool,
 }
 
@@ -2156,6 +2493,8 @@ pub async fn admin_update_ldap_handler(
         } else {
             payload.default_org_id.trim().to_string()
         },
+        user_ou_dn: payload.user_ou_dn.trim().to_string(),
+        user_rdn_attr: payload.user_rdn_attr.trim().to_string(),
         skip_tls_verify: payload.skip_tls_verify,
     };
     next.validate()?;
@@ -2209,10 +2548,144 @@ pub async fn admin_test_ldap_handler(
         default_role: stored.default_role,
         admin_group_dn: stored.admin_group_dn,
         default_org_id: stored.default_org_id,
+        user_ou_dn: stored.user_ou_dn,
+        user_rdn_attr: stored.user_rdn_attr,
         skip_tls_verify: payload.skip_tls_verify.unwrap_or(stored.skip_tls_verify),
     };
     let res = test_ldap_connection(&probe_cfg, payload.test_username.as_deref()).await?;
     Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SyncLdapPayload {
+    pub url: Option<String>,
+    pub base_dn: Option<String>,
+    pub search_pattern: Option<String>,
+    pub manager_dn: Option<String>,
+    pub manager_password: Option<String>,
+    pub default_role: Option<String>,
+    pub admin_group_dn: Option<String>,
+    pub default_org_id: Option<String>,
+    pub skip_tls_verify: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LdapSyncResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub total_found: usize,
+    pub created_count: usize,
+    pub updated_count: usize,
+    pub skipped_count: usize,
+    pub skipped_details: Vec<String>,
+    pub message: String,
+}
+
+/// `POST /api/v1/admin/ldap/sync`
+pub async fn admin_sync_ldap_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    maybe_body: Option<Json<SyncLdapPayload>>,
+) -> Result<Json<LdapSyncResult>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let stored = state.ldap_config.read().await.clone();
+    let payload = maybe_body.map(|Json(p)| p).unwrap_or_default();
+
+    let effective_cfg = LdapAuthConfig {
+        enabled: true,
+        url: payload
+            .url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(stored.url),
+        base_dn: payload
+            .base_dn
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(stored.base_dn),
+        search_pattern: payload
+            .search_pattern
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(stored.search_pattern),
+        manager_dn: payload.manager_dn.unwrap_or(stored.manager_dn),
+        manager_password: payload
+            .manager_password
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stored.manager_password),
+        default_role: payload
+            .default_role
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(stored.default_role),
+        admin_group_dn: payload.admin_group_dn.unwrap_or(stored.admin_group_dn),
+        default_org_id: payload
+            .default_org_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(stored.default_org_id),
+        user_ou_dn: stored.user_ou_dn,
+        user_rdn_attr: stored.user_rdn_attr,
+        skip_tls_verify: payload.skip_tls_verify.unwrap_or(stored.skip_tls_verify),
+    };
+
+    let started = std::time::Instant::now();
+    let (directory_users, mut skipped_details) = fetch_all_ldap_users(&effective_cfg).await?;
+    let total_found = directory_users.len() + skipped_details.len();
+    let mut created_count = 0_usize;
+    let mut updated_count = 0_usize;
+
+    for u in &directory_users {
+        match sync_ldap_user_into_db(&state.pool, &effective_cfg, u).await {
+            Ok(LdapUpsertOutcome::Created(_)) => created_count += 1,
+            Ok(LdapUpsertOutcome::Updated(_)) => updated_count += 1,
+            Ok(LdapUpsertOutcome::SkippedLocalConflict) => {
+                skipped_details.push(format!(
+                    "{} (与现有本地账号同名，已保留本地账号)",
+                    u.username
+                ));
+            }
+            Err(e) => {
+                skipped_details.push(format!("{} ({e})", u.username));
+            }
+        }
+    }
+
+    let skipped_count = skipped_details.len();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let skip_note = if skipped_count > 0 {
+        format!("，跳过 {skipped_count} 个冲突/异常条目")
+    } else {
+        String::new()
+    };
+    let message = format!(
+        "LDAP 目录同步完成 ({latency_ms} ms)：共检索到 {total_found} 个条目，新增 {created_count} 个账号，更新 {updated_count} 个账号{skip_note}"
+    );
+
+    write_audit_log(
+        &state.pool,
+        "admin.ldap_synced",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({
+            "total_found": total_found,
+            "created_count": created_count,
+            "updated_count": updated_count,
+            "skipped_count": skipped_count,
+            "latency_ms": latency_ms
+        }),
+    )
+    .await;
+
+    Ok(Json(LdapSyncResult {
+        ok: true,
+        latency_ms,
+        total_found,
+        created_count,
+        updated_count,
+        skipped_count,
+        skipped_details,
+        message,
+    }))
 }
 
 // --- Active SSO Sessions & Audit Logs ---

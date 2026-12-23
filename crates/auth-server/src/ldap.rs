@@ -50,6 +50,12 @@ pub struct LdapAuthConfig {
     /// Default organization ID assigned to JIT-provisioned LDAP accounts
     #[serde(default = "default_org_id")]
     pub default_org_id: String,
+    /// Optional parent OU DN for newly created LDAP accounts (e.g. `ou=users,dc=cangling,dc=cn`)
+    #[serde(default)]
+    pub user_ou_dn: String,
+    /// Optional RDN attribute for newly created LDAP accounts (`cn` or `uid`; auto-detected if empty)
+    #[serde(default)]
+    pub user_rdn_attr: String,
     /// Skip TLS server certificate chain verification for self-signed intranet Step-CA LDAPS
     #[serde(default)]
     pub skip_tls_verify: bool,
@@ -79,6 +85,8 @@ impl Default for LdapAuthConfig {
             default_role: default_ldap_role(),
             admin_group_dn: String::new(),
             default_org_id: default_org_id(),
+            user_ou_dn: String::new(),
+            user_rdn_attr: String::new(),
             skip_tls_verify: false,
         }
     }
@@ -118,6 +126,14 @@ impl LdapAuthConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(default_org_id);
+        let user_ou_dn = std::env::var("AUTH_LDAP_USER_OU_DN")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let user_rdn_attr = std::env::var("AUTH_LDAP_USER_RDN_ATTR")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let enabled = std::env::var("AUTH_LDAP_ENABLED")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
@@ -135,6 +151,8 @@ impl LdapAuthConfig {
             default_role,
             admin_group_dn,
             default_org_id: org_id,
+            user_ou_dn,
+            user_rdn_attr,
             skip_tls_verify,
         })
     }
@@ -163,6 +181,16 @@ impl LdapAuthConfig {
                     .into(),
             ));
         }
+        if !self.user_rdn_attr.trim().is_empty()
+            && !matches!(
+                self.user_rdn_attr.trim().to_ascii_lowercase().as_str(),
+                "cn" | "uid"
+            )
+        {
+            return Err(AuthError::InvalidRequest(
+                "新建 LDAP 账号 RDN 属性仅支持 cn 或 uid（留空自动探测）".into(),
+            ));
+        }
         let probe_filter = pat.replace("{0}", "probe_user");
         compile_ldap_filter(&probe_filter)?;
         Ok(())
@@ -180,6 +208,8 @@ pub struct LdapAuthPublicView {
     pub default_role: String,
     pub admin_group_dn: String,
     pub default_org_id: String,
+    pub user_ou_dn: String,
+    pub user_rdn_attr: String,
     pub skip_tls_verify: bool,
 }
 
@@ -199,6 +229,8 @@ impl From<&LdapAuthConfig> for LdapAuthPublicView {
             default_role: cfg.default_role.clone(),
             admin_group_dn: cfg.admin_group_dn.clone(),
             default_org_id: cfg.default_org_id.clone(),
+            user_ou_dn: cfg.user_ou_dn.clone(),
+            user_rdn_attr: cfg.user_rdn_attr.clone(),
             skip_tls_verify: cfg.skip_tls_verify,
         }
     }
@@ -225,6 +257,7 @@ pub struct LdapAuthenticatedUser {
     pub username: String,
     pub display_name: Option<String>,
     pub email: Option<String>,
+    pub phone: Option<String>,
     pub dn: String,
     pub member_of: Vec<String>,
     pub is_admin_group: bool,
@@ -512,13 +545,26 @@ impl LdapClient {
         filter_ber: &[u8],
         attributes: &[&str],
     ) -> Result<Vec<LdapSearchEntry>, AuthError> {
+        self.search_with_limits(base_dn, scope, size_limit, 5, filter_ber, attributes)
+            .await
+    }
+
+    async fn search_with_limits(
+        &mut self,
+        base_dn: &str,
+        scope: i32,
+        size_limit: i32,
+        time_limit_secs: i32,
+        filter_ber: &[u8],
+        attributes: &[&str],
+    ) -> Result<Vec<LdapSearchEntry>, AuthError> {
         let msg_id = self.alloc_msg_id();
         let mut req = Vec::new();
         req.extend_from_slice(&encode_ber_octet_str(base_dn.as_bytes()));
         req.extend_from_slice(&encode_ber_enum(scope));
         req.extend_from_slice(&encode_ber_enum(0));
         req.extend_from_slice(&encode_ber_int(size_limit));
-        req.extend_from_slice(&encode_ber_int(5));
+        req.extend_from_slice(&encode_ber_int(time_limit_secs));
         req.extend_from_slice(&encode_ber_bool(false));
         req.extend_from_slice(filter_ber);
         let mut attr_seq = Vec::new();
@@ -556,6 +602,178 @@ impl LdapClient {
             }
         }
         Ok(entries)
+    }
+
+    async fn entry_exists(&mut self, dn: &str) -> Result<bool, AuthError> {
+        let filter_ber = compile_ldap_filter("(objectClass=*)")?;
+        let msg_id = self.alloc_msg_id();
+        let mut req = Vec::new();
+        req.extend_from_slice(&encode_ber_octet_str(dn.as_bytes()));
+        req.extend_from_slice(&encode_ber_enum(0)); // baseObject
+        req.extend_from_slice(&encode_ber_enum(0));
+        req.extend_from_slice(&encode_ber_int(1));
+        req.extend_from_slice(&encode_ber_int(5));
+        req.extend_from_slice(&encode_ber_bool(true)); // typesOnly
+        req.extend_from_slice(&filter_ber);
+        req.extend_from_slice(&encode_ber_tlv(0x30, &encode_ber_octet_str(b"1.1")));
+
+        let search_op = encode_ber_tlv(0x63, &req);
+        self.send_op(msg_id, search_op).await?;
+
+        let mut found = false;
+        loop {
+            let (rid, op_tag, op_bytes) = self.recv_message().await?;
+            if rid != msg_id {
+                continue;
+            }
+            match op_tag {
+                0x64 => found = true,
+                0x73 => {}
+                0x65 => {
+                    let (code, _diag) = parse_ldap_result(&op_bytes)?;
+                    return Ok(code == 0 && found);
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    /// RFC 4511 Section 4.7 `AddRequest` (`0x68` -> `0x69`)
+    async fn add_entry(&mut self, dn: &str, attrs: &[(&str, &[&str])]) -> Result<(), AuthError> {
+        let msg_id = self.alloc_msg_id();
+        let mut attr_list = Vec::new();
+        for (attr_type, values) in attrs {
+            let non_empty: Vec<&str> = values.iter().copied().filter(|v| !v.is_empty()).collect();
+            if non_empty.is_empty() {
+                continue;
+            }
+            let mut vals_set = Vec::new();
+            for v in non_empty {
+                vals_set.extend_from_slice(&encode_ber_octet_str(v.as_bytes()));
+            }
+            let mut partial = encode_ber_octet_str(attr_type.as_bytes());
+            partial.extend_from_slice(&encode_ber_tlv(0x31, &vals_set));
+            attr_list.extend_from_slice(&encode_ber_tlv(0x30, &partial));
+        }
+
+        let mut req = encode_ber_octet_str(dn.as_bytes());
+        req.extend_from_slice(&encode_ber_tlv(0x30, &attr_list));
+        let add_op = encode_ber_tlv(0x68, &req);
+        self.send_op(msg_id, add_op).await?;
+
+        loop {
+            let (rid, op_tag, op_bytes) = self.recv_message().await?;
+            if rid != msg_id {
+                continue;
+            }
+            if op_tag != 0x69 {
+                return Err(AuthError::Internal(format!(
+                    "预期 LDAP AddResponse (0x69)，实际收到 0x{op_tag:02x}"
+                )));
+            }
+            let (code, diag) = parse_ldap_result(&op_bytes)?;
+            return match code {
+                0 => Ok(()),
+                68 => Err(AuthError::Conflict(format!(
+                    "LDAP 目录中已存在该账号条目 ({dn})"
+                ))),
+                32 => Err(AuthError::InvalidRequest(format!(
+                    "LDAP 父级目录节点不存在，无法创建 {dn} ({diag})"
+                ))),
+                50 => Err(AuthError::AccessDenied(format!(
+                    "LDAP 管理绑定账号无写入权限 (code=50): {diag}"
+                ))),
+                _ => Err(AuthError::Internal(format!(
+                    "LDAP 创建账号条目失败 (code={code}): {diag}"
+                ))),
+            };
+        }
+    }
+
+    /// RFC 4511 Section 4.6 `ModifyRequest` (`0x66` -> `0x67`)
+    /// `operation`: `0` = add, `1` = delete, `2` = replace
+    async fn modify_entry(
+        &mut self,
+        dn: &str,
+        changes: &[(i32, &str, &[&str])],
+    ) -> Result<(), AuthError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let msg_id = self.alloc_msg_id();
+        let mut changes_seq = Vec::new();
+        for (op, attr_type, values) in changes {
+            let mut vals_set = Vec::new();
+            for v in *values {
+                if !v.is_empty() {
+                    vals_set.extend_from_slice(&encode_ber_octet_str(v.as_bytes()));
+                }
+            }
+            let mut partial = encode_ber_octet_str(attr_type.as_bytes());
+            partial.extend_from_slice(&encode_ber_tlv(0x31, &vals_set));
+            let mut change_item = encode_ber_enum(*op);
+            change_item.extend_from_slice(&encode_ber_tlv(0x30, &partial));
+            changes_seq.extend_from_slice(&encode_ber_tlv(0x30, &change_item));
+        }
+
+        let mut req = encode_ber_octet_str(dn.as_bytes());
+        req.extend_from_slice(&encode_ber_tlv(0x30, &changes_seq));
+        let mod_op = encode_ber_tlv(0x66, &req);
+        self.send_op(msg_id, mod_op).await?;
+
+        loop {
+            let (rid, op_tag, op_bytes) = self.recv_message().await?;
+            if rid != msg_id {
+                continue;
+            }
+            if op_tag != 0x67 {
+                return Err(AuthError::Internal(format!(
+                    "预期 LDAP ModifyResponse (0x67)，实际收到 0x{op_tag:02x}"
+                )));
+            }
+            let (code, diag) = parse_ldap_result(&op_bytes)?;
+            return match code {
+                0 => Ok(()),
+                32 => Err(AuthError::NotFound(format!(
+                    "上游 LDAP 目录中未找到条目 {dn}"
+                ))),
+                50 => Err(AuthError::AccessDenied(format!(
+                    "LDAP 管理绑定账号无修改权限 (code=50): {diag}"
+                ))),
+                _ => Err(AuthError::Internal(format!(
+                    "LDAP 修改条目失败 (code={code}): {diag}"
+                ))),
+            };
+        }
+    }
+
+    /// RFC 4511 Section 4.8 `DelRequest` (`0x4a` -> `0x6b`)
+    async fn delete_entry(&mut self, dn: &str) -> Result<(), AuthError> {
+        let msg_id = self.alloc_msg_id();
+        let del_op = encode_ber_tlv(0x4a, dn.as_bytes());
+        self.send_op(msg_id, del_op).await?;
+
+        loop {
+            let (rid, op_tag, op_bytes) = self.recv_message().await?;
+            if rid != msg_id {
+                continue;
+            }
+            if op_tag != 0x6b {
+                return Err(AuthError::Internal(format!(
+                    "预期 LDAP DelResponse (0x6b)，实际收到 0x{op_tag:02x}"
+                )));
+            }
+            let (code, diag) = parse_ldap_result(&op_bytes)?;
+            return match code {
+                0 | 32 => Ok(()),
+                50 => Err(AuthError::AccessDenied(format!(
+                    "LDAP 管理绑定账号无删除权限 (code=50): {diag}"
+                ))),
+                _ => Err(AuthError::Internal(format!(
+                    "LDAP 删除条目失败 (code={code}): {diag}"
+                ))),
+            };
+        }
     }
 
     async fn unbind(mut self) {
@@ -770,6 +988,8 @@ pub async fn authenticate_ldap_user(
                 "displayName",
                 "sn",
                 "mail",
+                "telephoneNumber",
+                "mobile",
                 "memberOf",
             ],
         )
@@ -790,17 +1010,51 @@ pub async fn authenticate_ldap_user(
         return Ok(None);
     }
 
+    let fallback_uid = clean_login
+        .split('@')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    entry_to_ldap_user(entry, fallback_uid, &cfg.admin_group_dn).map(Some)
+}
+
+const LDAP_USER_ATTRS: &[&str] = &[
+    "uid",
+    "sAMAccountName",
+    "cn",
+    "displayName",
+    "sn",
+    "mail",
+    "telephoneNumber",
+    "mobile",
+    "memberOf",
+];
+
+fn extract_rdn_value(dn: &str) -> Option<&str> {
+    let first_comp = dn.split(',').next()?.trim();
+    let (_attr, val) = first_comp.split_once('=')?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn entry_to_ldap_user(
+    entry: &LdapSearchEntry,
+    fallback_uid: Option<&str>,
+    admin_group_dn: &str,
+) -> Result<LdapAuthenticatedUser, AuthError> {
     let raw_uid = entry
         .first_attr("uid")
         .or_else(|| entry.first_attr("sAMAccountName"))
-        .or_else(|| {
-            clean_login
-                .split('@')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(clean_login);
+        .or(fallback_uid)
+        .or_else(|| extract_rdn_value(&entry.dn))
+        .or_else(|| entry.first_attr("cn"))
+        .ok_or_else(|| {
+            AuthError::InvalidRequest(format!("LDAP 条目 {} 缺少可用的用户名属性", entry.dn))
+        })?;
     let username = sanitize_ldap_username(raw_uid)?;
     let display_name = entry
         .first_attr("displayName")
@@ -810,29 +1064,435 @@ pub async fn authenticate_ldap_user(
     let email = entry
         .first_attr("mail")
         .map(|s| s.chars().take(128).collect::<String>());
+    let phone = entry
+        .first_attr("telephoneNumber")
+        .or_else(|| entry.first_attr("mobile"))
+        .map(|s| s.chars().take(32).collect::<String>());
     let member_of = entry.attrs.get("memberof").cloned().unwrap_or_default();
-    let admin_dn = cfg.admin_group_dn.trim();
+    let admin_dn = admin_group_dn.trim();
     let is_admin_group = !admin_dn.is_empty()
         && member_of
             .iter()
             .any(|g| g.trim().eq_ignore_ascii_case(admin_dn));
 
-    Ok(Some(LdapAuthenticatedUser {
+    Ok(LdapAuthenticatedUser {
         username,
         display_name,
         email,
+        phone,
         dn: entry.dn.clone(),
         member_of,
         is_admin_group,
-    }))
+    })
 }
 
-fn sanitize_ldap_username(raw: &str) -> Result<String, AuthError> {
+async fn connect_bound_ldap(
+    cfg: &LdapAuthConfig,
+    require_manager: bool,
+) -> Result<LdapClient, AuthError> {
+    if cfg.url.trim().is_empty() {
+        return Err(AuthError::InvalidRequest(
+            "尚未配置上游 LDAP 目录服务地址".into(),
+        ));
+    }
+    if cfg.base_dn.trim().is_empty() {
+        return Err(AuthError::InvalidRequest(
+            "尚未配置上游 LDAP 基础 DN (Base DN)".into(),
+        ));
+    }
+    if require_manager && cfg.manager_dn.trim().is_empty() {
+        return Err(AuthError::InvalidRequest(
+            "执行 LDAP 目录写入操作需要先配置具有写权限的「管理绑定 DN」与密码".into(),
+        ));
+    }
+    let ep = parse_ldap_endpoint(&cfg.url)?;
+    let mut client = LdapClient::connect(&ep, cfg.skip_tls_verify).await?;
+    if !cfg.manager_dn.trim().is_empty() {
+        let code = client
+            .simple_bind(cfg.manager_dn.trim(), &cfg.manager_password)
+            .await?;
+        if code != 0 {
+            client.unbind().await;
+            return Err(AuthError::Unauthorized(format!(
+                "LDAP 管理账号 ({}) 绑定认证失败 (code={code})",
+                cfg.manager_dn.trim()
+            )));
+        }
+    }
+    Ok(client)
+}
+
+async fn resolve_ldap_user_dn(
+    client: &mut LdapClient,
+    cfg: &LdapAuthConfig,
+    known_dn: Option<&str>,
+    username: &str,
+) -> Result<String, AuthError> {
+    if let Some(dn) = known_dn.map(str::trim).filter(|s| !s.is_empty())
+        && client.entry_exists(dn).await.unwrap_or(false)
+    {
+        return Ok(dn.to_string());
+    }
+    let pat = if cfg.search_pattern.trim().is_empty() {
+        DEFAULT_SEARCH_PATTERN
+    } else {
+        cfg.search_pattern.trim()
+    };
+    let escaped = escape_ldap_filter_value(username.trim());
+    let filter_str = pat.replace("{0}", &escaped);
+    let filter_ber = compile_ldap_filter(&filter_str)?;
+    let hits = client
+        .search(cfg.base_dn.trim(), 2, 2, &filter_ber, &["uid", "cn"])
+        .await?;
+    if let Some(first) = hits.first()
+        && !first.dn.trim().is_empty()
+    {
+        return Ok(first.dn.clone());
+    }
+    Err(AuthError::NotFound(format!(
+        "在上游 LDAP 目录 ({}) 中未找到账号 '{}'",
+        cfg.base_dn.trim(),
+        username.trim()
+    )))
+}
+
+/// Pull all person entries matching the configured LDAP directory filter for bulk synchronization.
+pub async fn fetch_all_ldap_users(
+    cfg: &LdapAuthConfig,
+) -> Result<(Vec<LdapAuthenticatedUser>, Vec<String>), AuthError> {
+    let mut client = connect_bound_ldap(cfg, false).await?;
+    let base_dn = cfg.base_dn.trim();
+    let pat = if cfg.search_pattern.trim().is_empty() {
+        DEFAULT_SEARCH_PATTERN
+    } else {
+        cfg.search_pattern.trim()
+    };
+    let wildcard_filter = pat.replace("{0}", "*");
+    let filter_ber = match compile_ldap_filter(&wildcard_filter) {
+        Ok(b) => b,
+        Err(_) => compile_ldap_filter("(objectClass=inetOrgPerson)")?,
+    };
+
+    let entries = client
+        .search_with_limits(base_dn, 2, 5000, 20, &filter_ber, LDAP_USER_ATTRS)
+        .await?;
+    client.unbind().await;
+
+    let mut users = Vec::with_capacity(entries.len());
+    let mut skipped = Vec::new();
+    for entry in &entries {
+        if entry.dn.trim().is_empty() {
+            continue;
+        }
+        match entry_to_ldap_user(entry, None, &cfg.admin_group_dn) {
+            Ok(u) => users.push(u),
+            Err(e) => skipped.push(format!("{} ({e})", entry.dn)),
+        }
+    }
+    Ok((users, skipped))
+}
+
+/// Create a brand-new `inetOrgPerson` entry in the upstream LDAP directory.
+pub async fn create_ldap_directory_user(
+    cfg: &LdapAuthConfig,
+    username: &str,
+    password: &str,
+    display_name: Option<&str>,
+    email: Option<&str>,
+    phone: Option<&str>,
+) -> Result<LdapAuthenticatedUser, AuthError> {
+    let clean_username = sanitize_ldap_username(username)?;
+    if password.len() < 8 {
+        return Err(AuthError::InvalidRequest("密码长度至少 8 个字符".into()));
+    }
+    let mut client = connect_bound_ldap(cfg, true).await?;
+    let base_dn = cfg.base_dn.trim();
+
+    // Verify username does not already exist anywhere under base_dn
+    let pat = if cfg.search_pattern.trim().is_empty() {
+        DEFAULT_SEARCH_PATTERN
+    } else {
+        cfg.search_pattern.trim()
+    };
+    let dup_filter =
+        compile_ldap_filter(&pat.replace("{0}", &escape_ldap_filter_value(&clean_username)))?;
+    let existing = client.search(base_dn, 2, 1, &dup_filter, &["uid"]).await?;
+    if let Some(hit) = existing.first() {
+        client.unbind().await;
+        return Err(AuthError::Conflict(format!(
+            "上游 LDAP 目录中已存在同名账号 '{}' (DN: {})",
+            clean_username, hit.dn
+        )));
+    }
+
+    // Resolve parent OU DN
+    let parent_dn = if !cfg.user_ou_dn.trim().is_empty() {
+        cfg.user_ou_dn.trim().to_string()
+    } else {
+        let ou_users = format!("ou=users,{base_dn}");
+        let ou_people = format!("ou=people,{base_dn}");
+        if client.entry_exists(&ou_users).await.unwrap_or(false) {
+            ou_users
+        } else if client.entry_exists(&ou_people).await.unwrap_or(false) {
+            ou_people
+        } else {
+            base_dn.to_string()
+        }
+    };
+
+    // Resolve RDN attribute (`cn` vs `uid`), auto-detecting existing directory convention
+    let rdn_attr = if matches!(
+        cfg.user_rdn_attr.trim().to_ascii_lowercase().as_str(),
+        "cn" | "uid"
+    ) {
+        cfg.user_rdn_attr.trim().to_ascii_lowercase()
+    } else {
+        let sample_filter = compile_ldap_filter("(objectClass=inetOrgPerson)")?;
+        let sample = client
+            .search(&parent_dn, 1, 1, &sample_filter, &["1.1"])
+            .await
+            .unwrap_or_default();
+        if let Some(first) = sample.first() {
+            let prefix = first
+                .dn
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if prefix == "uid" {
+                "uid".to_string()
+            } else {
+                "cn".to_string()
+            }
+        } else {
+            "cn".to_string()
+        }
+    };
+
+    let escaped_rdn = escape_ldap_dn_value(&clean_username);
+    let dn = format!("{rdn_attr}={escaped_rdn},{parent_dn}");
+    let disp = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&clean_username);
+    let mail_clean = email.map(str::trim).filter(|s| !s.is_empty());
+    let phone_clean = phone.map(str::trim).filter(|s| !s.is_empty());
+
+    let obj_classes = ["top", "person", "organizationalPerson", "inetOrgPerson"];
+    let uid_vals = [clean_username.as_str()];
+    let cn_vals = [clean_username.as_str()];
+    let sn_vals = [disp];
+    let disp_vals = [disp];
+    let pwd_vals = [password];
+    let mail_vals;
+    let phone_vals;
+
+    let mut attrs: Vec<(&str, &[&str])> = vec![
+        ("objectClass", &obj_classes),
+        ("uid", &uid_vals),
+        ("cn", &cn_vals),
+        ("sn", &sn_vals),
+        ("displayName", &disp_vals),
+        ("userPassword", &pwd_vals),
+    ];
+    if let Some(m) = mail_clean {
+        mail_vals = [m];
+        attrs.push(("mail", &mail_vals));
+    }
+    if let Some(p) = phone_clean {
+        phone_vals = [p];
+        attrs.push(("telephoneNumber", &phone_vals));
+    }
+
+    let add_res = client.add_entry(&dn, &attrs).await;
+    client.unbind().await;
+    add_res?;
+
+    let disp_owned = disp.to_string();
+    Ok(LdapAuthenticatedUser {
+        username: clean_username,
+        display_name: Some(disp_owned),
+        email: mail_clean.map(str::to_string),
+        phone: phone_clean.map(str::to_string),
+        dn,
+        member_of: Vec::new(),
+        is_admin_group: false,
+    })
+}
+
+/// Modify profile attributes (`displayName`, `sn`, `mail`, `telephoneNumber`) on an existing LDAP user entry.
+pub async fn update_ldap_directory_user(
+    cfg: &LdapAuthConfig,
+    known_dn: Option<&str>,
+    username: &str,
+    display_name: &str,
+    email: Option<&str>,
+    phone: Option<&str>,
+) -> Result<String, AuthError> {
+    let mut client = connect_bound_ldap(cfg, true).await?;
+    let target_dn = match resolve_ldap_user_dn(&mut client, cfg, known_dn, username).await {
+        Ok(dn) => dn,
+        Err(e) => {
+            client.unbind().await;
+            return Err(e);
+        }
+    };
+
+    let disp = {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            username.trim()
+        } else {
+            trimmed
+        }
+    };
+    let disp_vals = [disp];
+    let sn_vals = [disp];
+    let mail_clean = email.map(str::trim).filter(|s| !s.is_empty());
+    let phone_clean = phone.map(str::trim).filter(|s| !s.is_empty());
+    let mail_vals_some;
+    let phone_vals_some;
+    let empty_vals: [&str; 0] = [];
+
+    let rdn_prefix = target_dn
+        .split('=')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    // `operation = 2` (replace): replaces existing attribute or deletes it when slice is empty
+    let mut changes: Vec<(i32, &str, &[&str])> = vec![(2, "displayName", &disp_vals)];
+    if rdn_prefix != "sn" {
+        changes.push((2, "sn", &sn_vals));
+    }
+    if let Some(m) = mail_clean {
+        mail_vals_some = [m];
+        changes.push((2, "mail", &mail_vals_some));
+    } else {
+        changes.push((2, "mail", &empty_vals));
+    }
+    if let Some(p) = phone_clean {
+        phone_vals_some = [p];
+        changes.push((2, "telephoneNumber", &phone_vals_some));
+    } else {
+        changes.push((2, "telephoneNumber", &empty_vals));
+    }
+
+    let mod_res = client.modify_entry(&target_dn, &changes).await;
+    client.unbind().await;
+    mod_res?;
+    Ok(target_dn)
+}
+
+/// Reset `userPassword` on an upstream LDAP user entry using manager credentials.
+pub async fn set_ldap_directory_password(
+    cfg: &LdapAuthConfig,
+    known_dn: Option<&str>,
+    username: &str,
+    new_password: &str,
+) -> Result<String, AuthError> {
+    if new_password.len() < 8 {
+        return Err(AuthError::InvalidRequest("密码长度至少 8 个字符".into()));
+    }
+    let mut client = connect_bound_ldap(cfg, true).await?;
+    let target_dn = match resolve_ldap_user_dn(&mut client, cfg, known_dn, username).await {
+        Ok(dn) => dn,
+        Err(e) => {
+            client.unbind().await;
+            return Err(e);
+        }
+    };
+    let pwd_vals = [new_password];
+    let changes: [(i32, &str, &[&str]); 1] = [(2, "userPassword", &pwd_vals)];
+    let mod_res = client.modify_entry(&target_dn, &changes).await;
+    client.unbind().await;
+    mod_res?;
+    Ok(target_dn)
+}
+
+/// Self-service password change for an LDAP-backed user: verifies `current_password` via Simple Bind first,
+/// then updates `userPassword` in OpenLDAP.
+pub async fn change_own_ldap_password(
+    cfg: &LdapAuthConfig,
+    known_dn: Option<&str>,
+    username: &str,
+    current_password: &str,
+    new_password: &str,
+) -> Result<(), AuthError> {
+    if current_password.is_empty() {
+        return Err(AuthError::InvalidRequest("请输入当前旧密码".into()));
+    }
+    if new_password.len() < 8 {
+        return Err(AuthError::InvalidRequest(
+            "新密码长度至少需要 8 位字符".into(),
+        ));
+    }
+    let ep = parse_ldap_endpoint(&cfg.url)?;
+
+    // Resolve DN first
+    let target_dn = {
+        let mut resolver = connect_bound_ldap(cfg, false).await?;
+        let dn_res = resolve_ldap_user_dn(&mut resolver, cfg, known_dn, username).await;
+        resolver.unbind().await;
+        dn_res?
+    };
+
+    // Verify current password via user DN Simple Bind
+    let mut user_client = LdapClient::connect(&ep, cfg.skip_tls_verify).await?;
+    let bind_code = user_client
+        .simple_bind(&target_dn, current_password)
+        .await?;
+    if bind_code != 0 {
+        user_client.unbind().await;
+        return Err(AuthError::Unauthorized("当前旧密码不正确".into()));
+    }
+
+    // Attempt self-modify on user's bound connection first; if ACL forbids self-write, fall back to manager_dn
+    let pwd_vals = [new_password];
+    let changes: [(i32, &str, &[&str]); 1] = [(2, "userPassword", &pwd_vals)];
+    let self_mod = user_client.modify_entry(&target_dn, &changes).await;
+    user_client.unbind().await;
+    if self_mod.is_ok() {
+        return Ok(());
+    }
+    if !cfg.manager_dn.trim().is_empty() {
+        set_ldap_directory_password(cfg, Some(&target_dn), username, new_password).await?;
+        return Ok(());
+    }
+    self_mod
+}
+
+/// Delete an entry from the upstream LDAP directory using manager credentials.
+pub async fn delete_ldap_directory_user(
+    cfg: &LdapAuthConfig,
+    known_dn: Option<&str>,
+    username: &str,
+) -> Result<(), AuthError> {
+    let mut client = connect_bound_ldap(cfg, true).await?;
+    let target_dn = match resolve_ldap_user_dn(&mut client, cfg, known_dn, username).await {
+        Ok(dn) => dn,
+        Err(AuthError::NotFound(_)) => {
+            client.unbind().await;
+            return Ok(());
+        }
+        Err(e) => {
+            client.unbind().await;
+            return Err(e);
+        }
+    };
+    let del_res = client.delete_entry(&target_dn).await;
+    client.unbind().await;
+    del_res
+}
+
+pub fn sanitize_ldap_username(raw: &str) -> Result<String, AuthError> {
     let cleaned: String = raw
         .trim()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+            if c.is_alphanumeric() || c == '_' || c == '-' || c == '.' {
                 c
             } else {
                 '_'
@@ -840,12 +1500,34 @@ fn sanitize_ldap_username(raw: &str) -> Result<String, AuthError> {
         })
         .take(64)
         .collect();
-    if cleaned.len() < 2 {
+    if cleaned.chars().count() < 2 {
         return Err(AuthError::InvalidRequest(
             "LDAP 账号标识 (uid) 长度不足 2 个字符".into(),
         ));
     }
     Ok(cleaned)
+}
+
+/// RFC 4514 Distinguished Name RDN attribute value escaping.
+pub fn escape_ldap_dn_value(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 8);
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_leading_special = idx == 0 && (ch == ' ' || ch == '#');
+        let is_trailing_space = idx + 1 == chars.len() && ch == ' ';
+        if is_leading_special
+            || is_trailing_space
+            || matches!(ch, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=')
+        {
+            out.push('\\');
+            out.push(ch);
+        } else if ch == '\0' {
+            out.push_str("\\00");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub fn escape_ldap_filter_value(input: &str) -> String {
@@ -1153,4 +1835,304 @@ fn parse_search_entry(bytes: &[u8]) -> Result<LdapSearchEntry, AuthError> {
         attrs.insert(attr_name, values);
     }
     Ok(LdapSearchEntry { dn, attrs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn unicode_username_and_dn_escaping_work() {
+        assert_eq!(sanitize_ldap_username("柴正英").unwrap(), "柴正英");
+        assert_eq!(sanitize_ldap_username("yy-1106").unwrap(), "yy-1106");
+        assert_eq!(escape_ldap_dn_value("a,b+c=d"), "a\\,b\\+c\\=d");
+    }
+
+    fn build_ldap_result_body(code: i32, diag: &str) -> Vec<u8> {
+        let mut out = encode_ber_enum(code);
+        out.extend_from_slice(&encode_ber_octet_str(b""));
+        out.extend_from_slice(&encode_ber_octet_str(diag.as_bytes()));
+        out
+    }
+
+    fn build_ldap_msg(msg_id: i32, op_tag: u8, op_body: &[u8]) -> Vec<u8> {
+        let mut body = encode_ber_int(msg_id);
+        body.extend_from_slice(&encode_ber_tlv(op_tag, op_body));
+        encode_ber_tlv(0x30, &body)
+    }
+
+    fn build_search_entry_msg(msg_id: i32, dn: &str, attrs: &[(&str, &[&str])]) -> Vec<u8> {
+        let mut attr_seq = Vec::new();
+        for (k, vals) in attrs {
+            let mut set_body = Vec::new();
+            for v in *vals {
+                set_body.extend_from_slice(&encode_ber_octet_str(v.as_bytes()));
+            }
+            let mut part = encode_ber_octet_str(k.as_bytes());
+            part.extend_from_slice(&encode_ber_tlv(0x31, &set_body));
+            attr_seq.extend_from_slice(&encode_ber_tlv(0x30, &part));
+        }
+        let mut entry_body = encode_ber_octet_str(dn.as_bytes());
+        entry_body.extend_from_slice(&encode_ber_tlv(0x30, &attr_seq));
+        build_ldap_msg(msg_id, 0x64, &entry_body)
+    }
+
+    #[tokio::test]
+    async fn ldap_sync_add_modify_and_delete_protocol_e2e() {
+        #[derive(Default)]
+        struct MockDir {
+            entries: HashMap<String, HashMap<String, Vec<String>>>,
+        }
+        let dir = Arc::new(Mutex::new(MockDir::default()));
+        {
+            let mut g = dir.lock().unwrap();
+            g.entries
+                .insert("ou=users,dc=cangling,dc=cn".into(), HashMap::new());
+            let mut u1 = HashMap::new();
+            u1.insert("uid".into(), vec!["柴正英".into()]);
+            u1.insert("cn".into(), vec!["柴正英".into()]);
+            u1.insert("displayname".into(), vec!["柴正英".into()]);
+            u1.insert("mail".into(), vec!["chai@cangling.cn".into()]);
+            g.entries
+                .insert("cn=柴正英,ou=users,dc=cangling,dc=cn".into(), u1);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir_srv = dir.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let dir_conn = dir_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 16384];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok((0x30, frame_body, _)) = parse_ber_tlv(&buf[..n]) else {
+                            break;
+                        };
+                        let Ok((0x02, id_bytes, rest)) = parse_ber_tlv(frame_body) else {
+                            break;
+                        };
+                        let msg_id = decode_ber_int(id_bytes).unwrap();
+                        let Ok((op_tag, op_body, _)) = parse_ber_tlv(rest) else {
+                            break;
+                        };
+                        match op_tag {
+                            0x60 => {
+                                // BindRequest -> BindResponse(0)
+                                let resp =
+                                    build_ldap_msg(msg_id, 0x61, &build_ldap_result_body(0, ""));
+                                let _ = sock.write_all(&resp).await;
+                            }
+                            0x63 => {
+                                // SearchRequest
+                                let (_, base_bytes, r1) = parse_ber_tlv(op_body).unwrap();
+                                let base_dn = String::from_utf8_lossy(base_bytes).to_string();
+                                let (_, scope_bytes, _) = parse_ber_tlv(r1).unwrap();
+                                let scope = decode_ber_int(scope_bytes).unwrap();
+
+                                let snapshot: Vec<(String, HashMap<String, Vec<String>>)> = {
+                                    let g = dir_conn.lock().unwrap();
+                                    g.entries
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect()
+                                };
+                                if scope == 0 {
+                                    let exists = snapshot
+                                        .iter()
+                                        .any(|(dn, _)| dn.eq_ignore_ascii_case(&base_dn));
+                                    if exists {
+                                        let ent = build_search_entry_msg(msg_id, &base_dn, &[]);
+                                        let _ = sock.write_all(&ent).await;
+                                        let done = build_ldap_msg(
+                                            msg_id,
+                                            0x65,
+                                            &build_ldap_result_body(0, ""),
+                                        );
+                                        let _ = sock.write_all(&done).await;
+                                    } else {
+                                        let done = build_ldap_msg(
+                                            msg_id,
+                                            0x65,
+                                            &build_ldap_result_body(32, "noSuchObject"),
+                                        );
+                                        let _ = sock.write_all(&done).await;
+                                    }
+                                } else {
+                                    // For duplicate probe filter containing exact equality `0xa3` on non-existent uid
+                                    let raw_str = String::from_utf8_lossy(op_body);
+                                    for (dn, attrs) in &snapshot {
+                                        if dn.starts_with("ou=") {
+                                            continue;
+                                        }
+                                        if raw_str.contains("newguy") && !dn.contains("newguy") {
+                                            continue;
+                                        }
+                                        let owned: Vec<(String, Vec<String>)> = attrs
+                                            .iter()
+                                            .map(|(k, v)| (k.clone(), v.clone()))
+                                            .collect();
+                                        let refs: Vec<(&str, Vec<&str>)> = owned
+                                            .iter()
+                                            .map(|(k, v)| {
+                                                (k.as_str(), v.iter().map(String::as_str).collect())
+                                            })
+                                            .collect();
+                                        let slice_refs: Vec<(&str, &[&str])> =
+                                            refs.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+                                        let ent = build_search_entry_msg(msg_id, dn, &slice_refs);
+                                        let _ = sock.write_all(&ent).await;
+                                    }
+                                    let done = build_ldap_msg(
+                                        msg_id,
+                                        0x65,
+                                        &build_ldap_result_body(0, ""),
+                                    );
+                                    let _ = sock.write_all(&done).await;
+                                }
+                            }
+                            0x68 => {
+                                // AddRequest
+                                let entry = parse_search_entry(op_body).unwrap();
+                                dir_conn
+                                    .lock()
+                                    .unwrap()
+                                    .entries
+                                    .insert(entry.dn, entry.attrs);
+                                let resp =
+                                    build_ldap_msg(msg_id, 0x69, &build_ldap_result_body(0, ""));
+                                let _ = sock.write_all(&resp).await;
+                            }
+                            0x66 => {
+                                // ModifyRequest
+                                let (_, dn_bytes, r1) = parse_ber_tlv(op_body).unwrap();
+                                let dn = String::from_utf8_lossy(dn_bytes).to_string();
+                                let (_, mut changes_bytes, _) = parse_ber_tlv(r1).unwrap();
+                                let resp = {
+                                    let mut g = dir_conn.lock().unwrap();
+                                    if let Some(attrs) = g.entries.get_mut(&dn) {
+                                        while !changes_bytes.is_empty() {
+                                            let (_, chg_body, next_c) =
+                                                parse_ber_tlv(changes_bytes).unwrap();
+                                            changes_bytes = next_c;
+                                            let (_, _op_b, part_rest) =
+                                                parse_ber_tlv(chg_body).unwrap();
+                                            let (_, part_body, _) =
+                                                parse_ber_tlv(part_rest).unwrap();
+                                            let (_, type_b, set_rest) =
+                                                parse_ber_tlv(part_body).unwrap();
+                                            let attr_name = String::from_utf8_lossy(type_b)
+                                                .to_ascii_lowercase();
+                                            let (_, mut set_b, _) =
+                                                parse_ber_tlv(set_rest).unwrap();
+                                            let mut vals = Vec::new();
+                                            while !set_b.is_empty() {
+                                                let (_, vb, nv) = parse_ber_tlv(set_b).unwrap();
+                                                set_b = nv;
+                                                vals.push(String::from_utf8_lossy(vb).to_string());
+                                            }
+                                            if vals.is_empty() {
+                                                attrs.remove(&attr_name);
+                                            } else {
+                                                attrs.insert(attr_name, vals);
+                                            }
+                                        }
+                                        build_ldap_msg(msg_id, 0x67, &build_ldap_result_body(0, ""))
+                                    } else {
+                                        build_ldap_msg(
+                                            msg_id,
+                                            0x67,
+                                            &build_ldap_result_body(32, "noSuchObject"),
+                                        )
+                                    }
+                                };
+                                let _ = sock.write_all(&resp).await;
+                            }
+                            0x4a => {
+                                // DelRequest
+                                let dn = String::from_utf8_lossy(op_body).to_string();
+                                dir_conn.lock().unwrap().entries.remove(&dn);
+                                let resp =
+                                    build_ldap_msg(msg_id, 0x6b, &build_ldap_result_body(0, ""));
+                                let _ = sock.write_all(&resp).await;
+                            }
+                            0x42 => break,
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = LdapAuthConfig {
+            enabled: true,
+            url: format!("ldap://127.0.0.1:{}", addr.port()),
+            base_dn: "dc=cangling,dc=cn".into(),
+            search_pattern: DEFAULT_SEARCH_PATTERN.into(),
+            manager_dn: "cn=admin,dc=cangling,dc=cn".into(),
+            manager_password: "secret".into(),
+            default_role: "viewer".into(),
+            admin_group_dn: String::new(),
+            default_org_id: "org-cangling".into(),
+            user_ou_dn: String::new(),
+            user_rdn_attr: String::new(),
+            skip_tls_verify: false,
+        };
+
+        // 1. Initial bulk sync finds Chinese uid user
+        let (users, skipped) = fetch_all_ldap_users(&cfg).await.unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].username, "柴正英");
+
+        // 2. Create a new LDAP user -> auto-detects `ou=users,dc=cangling,dc=cn` and `cn=` RDN!
+        let created = create_ldap_directory_user(
+            &cfg,
+            "newguy",
+            "StrongPass123!",
+            Some("新同事"),
+            Some("newguy@cangling.cn"),
+            Some("13912345678"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.dn, "cn=newguy,ou=users,dc=cangling,dc=cn");
+
+        // 3. Modify LDAP user attributes & clear phone
+        update_ldap_directory_user(
+            &cfg,
+            Some(&created.dn),
+            "newguy",
+            "新同事(已更新)",
+            Some("updated@cangling.cn"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 4. Reset LDAP user password
+        set_ldap_directory_password(&cfg, Some(&created.dn), "newguy", "ResetPass456!")
+            .await
+            .unwrap();
+
+        let (users_after, _) = fetch_all_ldap_users(&cfg).await.unwrap();
+        assert_eq!(users_after.len(), 2);
+        let edited = users_after.iter().find(|u| u.username == "newguy").unwrap();
+        assert_eq!(edited.display_name.as_deref(), Some("新同事(已更新)"));
+        assert_eq!(edited.email.as_deref(), Some("updated@cangling.cn"));
+        assert_eq!(edited.phone, None);
+
+        // 5. Delete LDAP user
+        delete_ldap_directory_user(&cfg, Some(&created.dn), "newguy")
+            .await
+            .unwrap();
+        let (users_final, _) = fetch_all_ldap_users(&cfg).await.unwrap();
+        assert_eq!(users_final.len(), 1);
+    }
 }
