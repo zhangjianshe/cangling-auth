@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use auth_core::{AccessTokenClaims, AuthError, Jwk, JwksDocument, UserView, sha256_hex, verify_jwt_with_jwks};
+use auth_core::{
+    AccessTokenClaims, AuthError, Jwk, JwksDocument, UserView, sha256_hex, verify_jwt_with_jwks,
+};
 use axum::{
     Json,
     http::{HeaderMap, StatusCode, header},
@@ -95,7 +97,11 @@ impl IntoResponse for ApiError {
 
 pub fn extract_client_ip(headers: &HeaderMap) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         return first.to_string();
     }
@@ -248,9 +254,10 @@ pub struct AdminActor {
 }
 
 pub async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AdminActor, AuthError> {
-    if let (Some(expected), Some(actual)) =
-        (state.admin_bootstrap_token.as_deref(), extract_bearer_token(headers))
-        && !expected.is_empty()
+    if let (Some(expected), Some(actual)) = (
+        state.admin_bootstrap_token.as_deref(),
+        extract_bearer_token(headers),
+    ) && !expected.is_empty()
         && auth_core::constant_time_eq_str(expected, &actual)
     {
         return Ok(AdminActor {
@@ -292,7 +299,9 @@ pub async fn verify_local_access_token(
             .await
             .map_err(crate::db::db_err)?;
     if revoked.is_some() {
-        return Err(AuthError::Unauthorized("Access token has been revoked".into()));
+        return Err(AuthError::Unauthorized(
+            "Access token has been revoked".into(),
+        ));
     }
     Ok(claims)
 }

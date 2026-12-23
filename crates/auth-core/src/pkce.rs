@@ -21,7 +21,11 @@ pub fn verify_s256(code_verifier: &str, code_challenge: &str) -> Result<(), Auth
     }
 
     let computed = compute_s256_challenge(code_verifier);
-    if computed.as_bytes().ct_eq(code_challenge.trim().as_bytes()).into() {
+    if computed
+        .as_bytes()
+        .ct_eq(code_challenge.trim().as_bytes())
+        .into()
+    {
         Ok(())
     } else {
         Err(AuthError::InvalidGrant(
@@ -37,9 +41,9 @@ pub fn validate_s256_challenge_format(code_challenge: &str) -> Result<(), AuthEr
             "PKCE S256 code_challenge must be a 43-character base64url SHA-256 digest".into(),
         ));
     }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .map_err(|_| AuthError::InvalidRequest("PKCE code_challenge is not valid base64url".into()))?;
+    let decoded = URL_SAFE_NO_PAD.decode(trimmed).map_err(|_| {
+        AuthError::InvalidRequest("PKCE code_challenge is not valid base64url".into())
+    })?;
     if decoded.len() != 32 {
         return Err(AuthError::InvalidRequest(
             "PKCE S256 code_challenge must decode to 32 bytes".into(),
@@ -99,7 +103,9 @@ pub fn generate_opaque_token(prefix: &str, byte_len: usize) -> String {
 pub fn validate_oauth21_redirect_uri(raw: &str) -> Result<String, AuthError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(AuthError::InvalidRedirectUri("redirect_uri cannot be empty".into()));
+        return Err(AuthError::InvalidRedirectUri(
+            "redirect_uri cannot be empty".into(),
+        ));
     }
     let parsed = Url::parse(trimmed).map_err(|e| {
         AuthError::InvalidRedirectUri(format!("Invalid redirect_uri '{trimmed}': {e}"))

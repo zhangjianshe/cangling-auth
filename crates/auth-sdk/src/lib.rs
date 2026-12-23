@@ -103,8 +103,9 @@ impl CanglingAuthClient {
         let state = generate_opaque_token("st_", 18);
         let nonce = generate_opaque_token("nc_", 18);
 
-        let mut url = Url::parse(&self.discovery.authorization_endpoint)
-            .map_err(|e| AuthError::InvalidRequest(format!("Invalid authorization_endpoint: {e}")))?;
+        let mut url = Url::parse(&self.discovery.authorization_endpoint).map_err(|e| {
+            AuthError::InvalidRequest(format!("Invalid authorization_endpoint: {e}"))
+        })?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", client_id)
@@ -178,7 +179,9 @@ impl CanglingAuthClient {
             return Err(AuthError::Unauthorized("Access token has expired".into()));
         }
         if claims.nbf > now + 30 {
-            return Err(AuthError::Unauthorized("Access token is not yet valid".into()));
+            return Err(AuthError::Unauthorized(
+                "Access token is not yet valid".into(),
+            ));
         }
         if let Some(aud) = expected_audience
             && !claims.aud.contains(aud)

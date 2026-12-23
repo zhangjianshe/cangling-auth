@@ -46,7 +46,9 @@ pub struct HealthResponse {
 }
 
 /// `GET /health`
-pub async fn health_handler(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+pub async fn health_handler(
+    State(state): State<AppState>,
+) -> Result<Json<HealthResponse>, ApiError> {
     let key_row = sqlx::query(
         "SELECT kid, alg FROM ca_signing_keys WHERE status = 'active' ORDER BY created_at DESC LIMIT 1",
     )
@@ -320,7 +322,12 @@ async fn upsert_ldap_user(
         .bind(&ldap_user.username)
         .bind(ldap_user.email.as_deref())
         .bind(if ldap_user.email.is_some() { 1 } else { 0 })
-        .bind(ldap_user.display_name.as_deref().unwrap_or(&ldap_user.username))
+        .bind(
+            ldap_user
+                .display_name
+                .as_deref()
+                .unwrap_or(&ldap_user.username),
+        )
         .bind(&ldap_user.dn)
         .bind(org_id)
         .bind(&now)
@@ -332,11 +339,12 @@ async fn upsert_ldap_user(
     };
 
     // Ensure configured default_role exists & is assigned
-    let role_exists: Option<String> = sqlx::query_scalar("SELECT name FROM ca_roles WHERE name = ?")
-        .bind(&cfg.default_role)
-        .fetch_optional(pool)
-        .await
-        .map_err(db_err)?;
+    let role_exists: Option<String> =
+        sqlx::query_scalar("SELECT name FROM ca_roles WHERE name = ?")
+            .bind(&cfg.default_role)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
     let default_role = role_exists.as_deref().unwrap_or("viewer");
     sqlx::query(
         "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
@@ -905,7 +913,11 @@ pub async fn admin_create_user_handler(
     .bind(&id)
     .bind(username)
     .bind(email_clean)
-    .bind(if payload.email_verified.unwrap_or(true) { 1 } else { 0 })
+    .bind(if payload.email_verified.unwrap_or(true) {
+        1
+    } else {
+        0
+    })
     .bind(payload.display_name.as_deref().unwrap_or(username).trim())
     .bind(payload.phone.unwrap_or_default().trim())
     .bind(&pwd_hash)
@@ -973,7 +985,9 @@ pub async fn admin_update_user_handler(
     }
     if admin.id.as_deref() == Some(user_id.as_str()) {
         if payload.status != "active" {
-            return Err(ApiError(AuthError::Conflict("不能停用当前登录的管理员自身".into())));
+            return Err(ApiError(AuthError::Conflict(
+                "不能停用当前登录的管理员自身".into(),
+            )));
         }
         if !payload.roles.iter().any(|r| r == "admin") {
             return Err(ApiError(AuthError::Conflict(
@@ -1107,7 +1121,9 @@ pub async fn admin_delete_user_handler(
     let admin = require_admin(&state, &headers).await?;
     let ip = extract_client_ip(&headers);
     if admin.id.as_deref() == Some(user_id.as_str()) {
-        return Err(ApiError(AuthError::Conflict("不能删除当前登录管理员自身".into())));
+        return Err(ApiError(AuthError::Conflict(
+            "不能删除当前登录管理员自身".into(),
+        )));
     }
     sqlx::query("DELETE FROM ca_users WHERE id = ?")
         .bind(&user_id)
@@ -1176,7 +1192,9 @@ pub async fn admin_create_org_handler(
     let _admin = require_admin(&state, &headers).await?;
     let slug = payload.slug.trim().to_ascii_lowercase();
     if slug.len() < 2 {
-        return Err(ApiError(AuthError::InvalidRequest("组织标识 slug 至少 2 个字符".into())));
+        return Err(ApiError(AuthError::InvalidRequest(
+            "组织标识 slug 至少 2 个字符".into(),
+        )));
     }
     let id = format!("org-{slug}");
     let now = Utc::now().to_rfc3339();
@@ -1214,7 +1232,9 @@ pub async fn admin_delete_org_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _admin = require_admin(&state, &headers).await?;
     if org_id == "org-cangling" {
-        return Err(ApiError(AuthError::Conflict("默认根组织 org-cangling 不可删除".into())));
+        return Err(ApiError(AuthError::Conflict(
+            "默认根组织 org-cangling 不可删除".into(),
+        )));
     }
     sqlx::query("DELETE FROM ca_organizations WHERE id = ?")
         .bind(&org_id)
@@ -1270,7 +1290,9 @@ pub async fn admin_create_role_handler(
     let _admin = require_admin(&state, &headers).await?;
     let name = payload.name.trim().to_ascii_lowercase();
     if name.len() < 2 {
-        return Err(ApiError(AuthError::InvalidRequest("角色名称至少 2 个字符".into())));
+        return Err(ApiError(AuthError::InvalidRequest(
+            "角色名称至少 2 个字符".into(),
+        )));
     }
     let now = Utc::now().to_rfc3339();
     let desc = payload.description.unwrap_or_default();
@@ -1402,7 +1424,9 @@ pub async fn admin_delete_scope_handler(
             .await
             .map_err(db_err)?;
     if is_builtin == Some(1) {
-        return Err(ApiError(AuthError::Conflict("标准内置 Scope 不可删除".into())));
+        return Err(ApiError(AuthError::Conflict(
+            "标准内置 Scope 不可删除".into(),
+        )));
     }
     sqlx::query("DELETE FROM ca_scopes WHERE name = ?")
         .bind(&name)
@@ -1520,7 +1544,12 @@ pub async fn admin_create_client_handler(
             clean_post_logout.push(validate_oauth21_redirect_uri(u)?);
         }
     }
-    if payload.grant_types.iter().any(|g| g == "authorization_code") && clean_redirects.is_empty() {
+    if payload
+        .grant_types
+        .iter()
+        .any(|g| g == "authorization_code")
+        && clean_redirects.is_empty()
+    {
         return Err(ApiError(AuthError::InvalidRedirectUri(
             "启用 authorization_code 模式时必须至少配置一个合法的 Redirect URI".into(),
         )));
@@ -1543,7 +1572,11 @@ pub async fn admin_create_client_handler(
     };
 
     let now = Utc::now().to_rfc3339();
-    let response_types = if payload.grant_types.iter().any(|g| g == "authorization_code") {
+    let response_types = if payload
+        .grant_types
+        .iter()
+        .any(|g| g == "authorization_code")
+    {
         vec!["code"]
     } else {
         vec![]
@@ -1851,7 +1884,10 @@ pub async fn admin_create_dcr_token_handler(
     let id = Uuid::new_v4().to_string();
     let now_ts = Utc::now().timestamp();
     let now_iso = Utc::now().to_rfc3339();
-    let expires_at = payload.ttl_hours.filter(|&h| h > 0).map(|h| now_ts + h * 3600);
+    let expires_at = payload
+        .ttl_hours
+        .filter(|&h| h > 0)
+        .map(|h| now_ts + h * 3600);
 
     sqlx::query(
         r#"
@@ -2021,7 +2057,9 @@ pub async fn admin_revoke_key_handler(
             .await
             .map_err(db_err)?;
     let Some(st) = status else {
-        return Err(ApiError(AuthError::NotFound("Signing key not found".into())));
+        return Err(ApiError(AuthError::NotFound(
+            "Signing key not found".into(),
+        )));
     };
     if st == "active" {
         return Err(ApiError(AuthError::Conflict(
@@ -2272,12 +2310,11 @@ pub async fn admin_list_audit_logs_handler(
         .filter(|s| matches!(*s, "success" | "failure" | "denied"));
 
     let (total, rows) = if let Some(outcome) = outcome_filter {
-        let total: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM ca_audit_logs WHERE outcome = ?")
-                .bind(outcome)
-                .fetch_one(&state.pool)
-                .await
-                .map_err(db_err)?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ca_audit_logs WHERE outcome = ?")
+            .bind(outcome)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
         let rows = sqlx::query(
             "SELECT * FROM ca_audit_logs WHERE outcome = ? ORDER BY id DESC LIMIT ? OFFSET ?",
         )
@@ -2293,13 +2330,12 @@ pub async fn admin_list_audit_logs_handler(
             .fetch_one(&state.pool)
             .await
             .map_err(db_err)?;
-        let rows =
-            sqlx::query("SELECT * FROM ca_audit_logs ORDER BY id DESC LIMIT ? OFFSET ?")
-                .bind(page_size)
-                .bind(offset)
-                .fetch_all(&state.pool)
-                .await
-                .map_err(db_err)?;
+        let rows = sqlx::query("SELECT * FROM ca_audit_logs ORDER BY id DESC LIMIT ? OFFSET ?")
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(db_err)?;
         (total, rows)
     };
 

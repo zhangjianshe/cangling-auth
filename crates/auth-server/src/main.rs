@@ -22,7 +22,10 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    db::{BootstrapConfig, SETTING_LDAP_CONFIG, get_json_setting, init_sqlite_pool, purge_expired_records, save_json_setting},
+    db::{
+        BootstrapConfig, SETTING_LDAP_CONFIG, get_json_setting, init_sqlite_pool,
+        purge_expired_records, save_json_setting,
+    },
     ldap::LdapAuthConfig,
     state::AppState,
 };
@@ -32,7 +35,11 @@ use crate::{
 struct WebAssets;
 
 #[derive(Debug, Parser)]
-#[command(name = "cangling-auth", version, about = "Cangling Unified OIDC 1.0 & OAuth 2.1 Identity Server (SQLite WAL)")]
+#[command(
+    name = "cangling-auth",
+    version,
+    about = "Cangling Unified OIDC 1.0 & OAuth 2.1 Identity Server (SQLite WAL)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -78,7 +85,11 @@ struct Cli {
 enum Commands {
     /// Run a local HTTP `/health` probe for container HEALTHCHECK
     Healthcheck {
-        #[arg(long, env = "AUTH_HEALTHCHECK_URL", default_value = "http://127.0.0.1:7608/health")]
+        #[arg(
+            long,
+            env = "AUTH_HEALTHCHECK_URL",
+            default_value = "http://127.0.0.1:7608/health"
+        )]
         url: String,
     },
 }
@@ -90,8 +101,14 @@ pub fn build_router(state: AppState) -> Router {
         // Health
         .route("/health", get(api::health_handler))
         // OIDC Discovery 1.0 & RFC 8414 OAuth Server Metadata & JWKS
-        .route("/.well-known/openid-configuration", get(oidc::discovery_handler))
-        .route("/.well-known/oauth-authorization-server", get(oidc::discovery_handler))
+        .route(
+            "/.well-known/openid-configuration",
+            get(oidc::discovery_handler),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oidc::discovery_handler),
+        )
         .route("/oauth2/jwks", get(oidc::jwks_handler))
         .route("/jwks.json", get(oidc::jwks_handler))
         // OAuth 2.1 Core & Extensions
@@ -109,19 +126,46 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/oauth2/register", post(oidc::dcr_register_handler))
         // Hosted SSO & Consent APIs
-        .route("/api/v1/auth/public-config", get(api::public_config_handler))
+        .route(
+            "/api/v1/auth/public-config",
+            get(api::public_config_handler),
+        )
         .route("/api/v1/auth/login", post(api::login_handler))
         .route("/api/v1/auth/logout", post(api::sso_logout_handler))
         .route("/api/v1/auth/me", get(api::me_handler))
-        .route("/api/v1/auth/consent-context", get(oidc::consent_context_handler))
-        .route("/api/v1/auth/consent-decision", post(oidc::consent_decision_handler))
+        .route(
+            "/api/v1/auth/consent-context",
+            get(oidc::consent_context_handler),
+        )
+        .route(
+            "/api/v1/auth/consent-decision",
+            post(oidc::consent_decision_handler),
+        )
         // Self-service Account Center APIs
-        .route("/api/v1/account/profile", put(api::update_my_profile_handler))
-        .route("/api/v1/account/password", post(api::change_my_password_handler))
-        .route("/api/v1/account/sessions", get(api::list_my_sessions_handler))
-        .route("/api/v1/account/sessions/{id}", delete(api::revoke_my_session_handler))
-        .route("/api/v1/account/consents", get(api::list_my_consents_handler))
-        .route("/api/v1/account/consents/{client_id}", delete(api::revoke_my_consent_handler))
+        .route(
+            "/api/v1/account/profile",
+            put(api::update_my_profile_handler),
+        )
+        .route(
+            "/api/v1/account/password",
+            post(api::change_my_password_handler),
+        )
+        .route(
+            "/api/v1/account/sessions",
+            get(api::list_my_sessions_handler),
+        )
+        .route(
+            "/api/v1/account/sessions/{id}",
+            delete(api::revoke_my_session_handler),
+        )
+        .route(
+            "/api/v1/account/consents",
+            get(api::list_my_consents_handler),
+        )
+        .route(
+            "/api/v1/account/consents/{client_id}",
+            delete(api::revoke_my_consent_handler),
+        )
         // Admin Management Console APIs
         .route("/api/v1/admin/overview", get(api::admin_overview_handler))
         .route(
@@ -173,26 +217,47 @@ pub fn build_router(state: AppState) -> Router {
             post(api::admin_rotate_client_secret_handler),
         )
         .route("/api/v1/admin/dcr", get(api::admin_get_dcr_handler))
-        .route("/api/v1/admin/dcr/policy", put(api::admin_update_dcr_policy_handler))
-        .route("/api/v1/admin/dcr/tokens", post(api::admin_create_dcr_token_handler))
+        .route(
+            "/api/v1/admin/dcr/policy",
+            put(api::admin_update_dcr_policy_handler),
+        )
+        .route(
+            "/api/v1/admin/dcr/tokens",
+            post(api::admin_create_dcr_token_handler),
+        )
         .route(
             "/api/v1/admin/dcr/tokens/{id}",
             delete(api::admin_revoke_dcr_token_handler),
         )
         .route("/api/v1/admin/keys", get(api::admin_list_keys_handler))
-        .route("/api/v1/admin/keys/rotate", post(api::admin_rotate_key_handler))
-        .route("/api/v1/admin/keys/{kid}/revoke", post(api::admin_revoke_key_handler))
+        .route(
+            "/api/v1/admin/keys/rotate",
+            post(api::admin_rotate_key_handler),
+        )
+        .route(
+            "/api/v1/admin/keys/{kid}/revoke",
+            post(api::admin_revoke_key_handler),
+        )
         .route(
             "/api/v1/admin/ldap",
             get(api::admin_get_ldap_handler).put(api::admin_update_ldap_handler),
         )
-        .route("/api/v1/admin/ldap/test", post(api::admin_test_ldap_handler))
-        .route("/api/v1/admin/sessions", get(api::admin_list_sessions_handler))
+        .route(
+            "/api/v1/admin/ldap/test",
+            post(api::admin_test_ldap_handler),
+        )
+        .route(
+            "/api/v1/admin/sessions",
+            get(api::admin_list_sessions_handler),
+        )
         .route(
             "/api/v1/admin/sessions/{id}",
             delete(api::admin_revoke_session_handler),
         )
-        .route("/api/v1/admin/audit-logs", get(api::admin_list_audit_logs_handler))
+        .route(
+            "/api/v1/admin/audit-logs",
+            get(api::admin_list_audit_logs_handler),
+        )
         // Static Embedded Web Console fallback
         .fallback(serve_embedded_web)
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
@@ -203,7 +268,11 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn serve_embedded_web(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
-    let path = if raw_path.is_empty() { "index.html" } else { raw_path };
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
 
     if let Some(asset) = WebAssets::get(path) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
@@ -250,10 +319,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("cangling_auth=info,auth_server=info,tower_http=info")),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new("cangling_auth=info,auth_server=info,tower_http=info")
+        }))
         .init();
 
     let listen_addr: SocketAddr = cli.listen_addr.parse()?;
@@ -342,7 +410,11 @@ mod tests {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db_path = tmp.path().join("test-auth.db").to_string_lossy().to_string();
+        let db_path = tmp
+            .path()
+            .join("test-auth.db")
+            .to_string_lossy()
+            .to_string();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -405,8 +477,13 @@ mod tests {
         let iat = dcr_tok_resp["initial_access_token"].as_str().unwrap();
 
         // 2. Discover OIDC Server via auth-sdk & dynamically register a Confidential Client (RFC 7591)
-        let sdk = CanglingAuthClient::discover(&issuer).await.expect("discover");
-        assert_eq!(sdk.discovery().code_challenge_methods_supported, vec!["S256"]);
+        let sdk = CanglingAuthClient::discover(&issuer)
+            .await
+            .expect("discover");
+        assert_eq!(
+            sdk.discovery().code_challenge_methods_supported,
+            vec!["S256"]
+        );
 
         // Enable client_credentials in DCR policy for test
         http.put(format!("{issuer}/api/v1/admin/dcr/policy"))
@@ -441,12 +518,17 @@ mod tests {
                     response_types: Some(vec!["code".into()]),
                     client_uri: None,
                     logo_uri: None,
-                    scope: Some("openid profile email roles org offline_access catalog:read".into()),
+                    scope: Some(
+                        "openid profile email roles org offline_access catalog:read".into(),
+                    ),
                 },
             )
             .await
             .expect("RFC 7591 DCR registration");
-        let client_secret = dcr_client.client_secret.clone().expect("confidential secret");
+        let client_secret = dcr_client
+            .client_secret
+            .clone()
+            .expect("confidential secret");
 
         // Second DCR attempt with exhausted max_uses=1 token must fail!
         assert!(
@@ -473,7 +555,12 @@ mod tests {
             .await
             .unwrap();
         assert!(no_pkce_resp.status().is_redirection());
-        let loc = no_pkce_resp.headers().get("location").unwrap().to_str().unwrap();
+        let loc = no_pkce_resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(loc.contains("error=invalid_request"), "got location: {loc}");
 
         // 4. Perform SSO login -> Consent -> OAuth 2.1 Authorization Code + PKCE S256
@@ -534,7 +621,10 @@ mod tests {
         let cb_url = url::Url::parse(decision["redirect_to"].as_str().unwrap()).unwrap();
         let pairs: std::collections::HashMap<_, _> = cb_url.query_pairs().into_owned().collect();
         let code = pairs.get("code").expect("authorization code");
-        assert_eq!(pairs.get("state").map(String::as_str), Some(auth_init.state.as_str()));
+        assert_eq!(
+            pairs.get("state").map(String::as_str),
+            Some(auth_init.state.as_str())
+        );
         assert_eq!(pairs.get("iss").map(String::as_str), Some(issuer.as_str()));
 
         // 5. Exchange code with PKCE verifier & verify ID Token (`nonce` + `at_hash`) + Access Token + UserInfo
@@ -612,7 +702,10 @@ mod tests {
             .introspect(&dcr_client.client_id, &client_secret, &tok2.access_token)
             .await
             .expect("introspect after family revocation");
-        assert!(!intro.active, "tok2 access_token jti must be marked inactive after family replay");
+        assert!(
+            !intro.active,
+            "tok2 access_token jti must be marked inactive after family replay"
+        );
 
         // 8. M2M Client Credentials + Introspection + RFC 7009 Revocation
         let m2m = sdk
@@ -626,9 +719,13 @@ mod tests {
         assert!(intro_m2m.active);
         assert_eq!(intro_m2m.scope.as_deref(), Some("catalog:read"));
 
-        sdk.revoke(&dcr_client.client_id, Some(&client_secret), &m2m.access_token)
-            .await
-            .expect("RFC 7009 revoke");
+        sdk.revoke(
+            &dcr_client.client_id,
+            Some(&client_secret),
+            &m2m.access_token,
+        )
+        .await
+        .expect("RFC 7009 revoke");
         let intro_after = sdk
             .introspect(&dcr_client.client_id, &client_secret, &m2m.access_token)
             .await

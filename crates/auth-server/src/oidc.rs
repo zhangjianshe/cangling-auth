@@ -4,10 +4,10 @@ use auth_core::{
     AccessTokenClaims, AudienceClaim, AuthError, AuthorizeQuery, DcrPolicyConfig,
     DynamicClientRegistrationRequest, DynamicClientRegistrationResponse, IdTokenClaims,
     IntrospectionRequest, IntrospectionResponse, JwksDocument, LogoutQuery, OidcDiscoveryDocument,
-    RevocationRequest, SigningAlgorithm, TokenFormRequest, TokenResponse, UserInfoClaims,
-    UserView, compute_at_hash, constant_time_eq_str, decode_jwt_unverified_payload,
-    generate_opaque_token, sha256_hex, sign_jwt, validate_oauth21_redirect_uri,
-    validate_s256_challenge_format, verify_jwt_with_jwks, verify_s256,
+    RevocationRequest, SigningAlgorithm, TokenFormRequest, TokenResponse, UserInfoClaims, UserView,
+    compute_at_hash, constant_time_eq_str, decode_jwt_unverified_payload, generate_opaque_token,
+    sha256_hex, sign_jwt, validate_oauth21_redirect_uri, validate_s256_challenge_format,
+    verify_jwt_with_jwks, verify_s256,
 };
 use axum::{
     Form, Json,
@@ -69,7 +69,8 @@ pub async fn load_client(
     let redirect_uris: Vec<String> =
         serde_json::from_str(r.get::<&str, _>("redirect_uris_json")).unwrap_or_default();
     let post_logout_redirect_uris: Vec<String> =
-        serde_json::from_str(r.get::<&str, _>("post_logout_redirect_uris_json")).unwrap_or_default();
+        serde_json::from_str(r.get::<&str, _>("post_logout_redirect_uris_json"))
+            .unwrap_or_default();
     let grant_types: Vec<String> =
         serde_json::from_str(r.get::<&str, _>("grant_types_json")).unwrap_or_default();
     let response_types: Vec<String> =
@@ -225,7 +226,9 @@ async fn validate_authorize_params(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AuthError::InvalidRequest("Missing required parameter 'client_id'".into()))?;
+        .ok_or_else(|| {
+            AuthError::InvalidRequest("Missing required parameter 'client_id'".into())
+        })?;
 
     let client = load_client(&state.pool, client_id)
         .await?
@@ -440,8 +443,7 @@ pub async fn authorize_handler(
         }
         let authorize_qs = serde_urlencoded::to_string(&next_q).unwrap_or_default();
         let return_to = format!("/oauth2/authorize?{authorize_qs}");
-        let mut login_url = Url::parse("http://local/")
-            .expect("static url");
+        let mut login_url = Url::parse("http://local/").expect("static url");
         login_url
             .query_pairs_mut()
             .append_pair("view", "login")
@@ -467,7 +469,8 @@ pub async fn authorize_handler(
 
     if skip_consent {
         let ip = extract_client_ip(&headers);
-        let redirect_target = issue_authorization_code_redirect(&state, &validated, &sess, &ip).await?;
+        let redirect_target =
+            issue_authorization_code_redirect(&state, &validated, &sess, &ip).await?;
         return Ok(Redirect::to(&redirect_target).into_response());
     }
 
@@ -512,7 +515,9 @@ pub async fn consent_context_handler(
 ) -> Result<Json<ConsentContextResponse>, ApiError> {
     let sess = resolve_sso_session(&state, &headers)
         .await?
-        .ok_or_else(|| AuthError::Unauthorized("SSO session expired; please sign in again".into()))?;
+        .ok_or_else(|| {
+            AuthError::Unauthorized("SSO session expired; please sign in again".into())
+        })?;
     let validated = match validate_authorize_params(&state, &q).await? {
         Ok(v) => v,
         Err(_) => {
@@ -528,7 +533,10 @@ pub async fn consent_context_handler(
         .map_err(db_err)?;
     let mut desc_map = std::collections::HashMap::new();
     for r in scope_rows {
-        desc_map.insert(r.get::<String, _>("name"), r.get::<String, _>("description"));
+        desc_map.insert(
+            r.get::<String, _>("name"),
+            r.get::<String, _>("description"),
+        );
     }
 
     let scopes = validated
@@ -825,11 +833,12 @@ fn extract_client_credentials(
             let decoded = BASE64_STD
                 .decode(b64.trim())
                 .map_err(|_| AuthError::InvalidClient("Malformed HTTP Basic credentials".into()))?;
-            let cred_str = String::from_utf8(decoded)
-                .map_err(|_| AuthError::InvalidClient("Invalid UTF-8 in Basic credentials".into()))?;
-            let (raw_id, raw_sec) = cred_str
-                .split_once(':')
-                .ok_or_else(|| AuthError::InvalidClient("Basic auth missing ':' separator".into()))?;
+            let cred_str = String::from_utf8(decoded).map_err(|_| {
+                AuthError::InvalidClient("Invalid UTF-8 in Basic credentials".into())
+            })?;
+            let (raw_id, raw_sec) = cred_str.split_once(':').ok_or_else(|| {
+                AuthError::InvalidClient("Basic auth missing ':' separator".into())
+            })?;
             // RFC 6749 §2.3.1: client_id & client_secret in Basic auth may be form-urlencoded
             let cid = urlencoding_decode(raw_id);
             let csec = urlencoding_decode(raw_sec);
@@ -887,13 +896,18 @@ async fn authenticate_client_for_endpoint(
             }
         }
         "client_secret_basic" | "client_secret_post" => {
-            if client.token_endpoint_auth_method == "client_secret_basic" && !used_basic && secret_opt.is_none() {
+            if client.token_endpoint_auth_method == "client_secret_basic"
+                && !used_basic
+                && secret_opt.is_none()
+            {
                 return Err(AuthError::InvalidClient(
                     "Client requires HTTP Basic authentication".into(),
                 ));
             }
             let provided = secret_opt.ok_or_else(|| {
-                AuthError::InvalidClient("Confidential client must authenticate with client_secret".into())
+                AuthError::InvalidClient(
+                    "Confidential client must authenticate with client_secret".into(),
+                )
             })?;
             let expected_hash = client.client_secret_hash.as_deref().ok_or_else(|| {
                 AuthError::InvalidClient("Confidential client has no active secret".into())
@@ -931,7 +945,8 @@ pub async fn token_handler(
     if !client.grant_types.iter().any(|g| g == &form.grant_type) {
         if form.grant_type == "password" {
             return Err(ApiError(AuthError::UnsupportedGrantType(
-                "OAuth 2.1 removes Resource Owner Password Credentials (grant_type=password)".into(),
+                "OAuth 2.1 removes Resource Owner Password Credentials (grant_type=password)"
+                    .into(),
             )));
         }
         if !matches!(
@@ -950,9 +965,13 @@ pub async fn token_handler(
     }
 
     let token_resp = match form.grant_type.as_str() {
-        "authorization_code" => handle_authorization_code_grant(&state, &client, &form, &ip).await?,
+        "authorization_code" => {
+            handle_authorization_code_grant(&state, &client, &form, &ip).await?
+        }
         "refresh_token" => handle_refresh_token_grant(&state, &client, &form, &ip).await?,
-        "client_credentials" => handle_client_credentials_grant(&state, &client, &form, &ip).await?,
+        "client_credentials" => {
+            handle_client_credentials_grant(&state, &client, &form, &ip).await?
+        }
         other => {
             return Err(ApiError(AuthError::UnsupportedGrantType(format!(
                 "Unsupported grant_type '{other}'"
@@ -1033,7 +1052,9 @@ async fn handle_authorization_code_grant(
 
     let expires_at: i64 = row.get("expires_at");
     if expires_at <= now_ts {
-        return Err(AuthError::InvalidGrant("Authorization code has expired".into()));
+        return Err(AuthError::InvalidGrant(
+            "Authorization code has expired".into(),
+        ));
     }
     if code_client_id != client.client_id {
         return Err(AuthError::InvalidGrant(
@@ -1050,10 +1071,9 @@ async fn handle_authorization_code_grant(
     }
 
     let stored_challenge: String = row.get("code_challenge");
-    let verifier = form
-        .code_verifier
-        .as_deref()
-        .ok_or_else(|| AuthError::InvalidRequest("OAuth 2.1 requires PKCE 'code_verifier'".into()))?;
+    let verifier = form.code_verifier.as_deref().ok_or_else(|| {
+        AuthError::InvalidRequest("OAuth 2.1 requires PKCE 'code_verifier'".into())
+    })?;
     verify_s256(verifier, &stored_challenge)?;
 
     let user = load_user_with_claims(&state.pool, &user_id)
@@ -1233,19 +1253,20 @@ async fn handle_refresh_token_grant(
 
     let original_scope: String = row.get("scope");
     let orig_set: HashSet<&str> = original_scope.split_whitespace().collect();
-    let effective_scope = if let Some(req_sc) = form.scope.as_deref().filter(|s| !s.trim().is_empty()) {
-        let req_vec: Vec<&str> = req_sc.split_whitespace().collect();
-        for s in &req_vec {
-            if !orig_set.contains(s) {
-                return Err(AuthError::InvalidScope(format!(
-                    "Requested scope '{s}' exceeds original grant"
-                )));
+    let effective_scope =
+        if let Some(req_sc) = form.scope.as_deref().filter(|s| !s.trim().is_empty()) {
+            let req_vec: Vec<&str> = req_sc.split_whitespace().collect();
+            for s in &req_vec {
+                if !orig_set.contains(s) {
+                    return Err(AuthError::InvalidScope(format!(
+                        "Requested scope '{s}' exceeds original grant"
+                    )));
+                }
             }
-        }
-        req_vec.join(" ")
-    } else {
-        original_scope.clone()
-    };
+            req_vec.join(" ")
+        } else {
+            original_scope.clone()
+        };
 
     let mark_rotated = sqlx::query(
         "UPDATE ca_refresh_tokens SET rotated_at = ? WHERE id = ? AND rotated_at IS NULL AND revoked_at IS NULL",
@@ -1256,7 +1277,9 @@ async fn handle_refresh_token_grant(
     .await
     .map_err(db_err)?;
     if mark_rotated.rows_affected() == 0 {
-        return Err(AuthError::InvalidGrant("Concurrent refresh token rotation rejected".into()));
+        return Err(AuthError::InvalidGrant(
+            "Concurrent refresh token rotation rejected".into(),
+        ));
     }
 
     let auth_time: i64 = row.get("auth_time");
@@ -1688,13 +1711,13 @@ async fn build_userinfo_response(
     Ok(Json(UserInfoClaims {
         sub: user.id,
         preferred_username: scopes.contains("profile").then_some(user.username.clone()),
-        name: scopes.contains("profile").then(|| {
-            if user.display_name.is_empty() {
+        name: scopes
+            .contains("profile")
+            .then_some(if user.display_name.is_empty() {
                 user.username
             } else {
                 user.display_name
-            }
-        }),
+            }),
         email: scopes.contains("email").then_some(user.email).flatten(),
         email_verified: scopes.contains("email").then_some(user.email_verified),
         picture: (scopes.contains("profile") && !user.avatar_url.is_empty())
@@ -1743,13 +1766,11 @@ pub async fn introspect_handler(
     let now_ts = Utc::now().timestamp();
     if raw.starts_with("ca_rt_") {
         let rt_hash = sha256_hex(raw);
-        let row = sqlx::query(
-            "SELECT * FROM ca_refresh_tokens WHERE token_hash = ?",
-        )
-        .bind(&rt_hash)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(db_err)?;
+        let row = sqlx::query("SELECT * FROM ca_refresh_tokens WHERE token_hash = ?")
+            .bind(&rt_hash)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
 
         let Some(r) = row else {
             return Ok(Json(IntrospectionResponse::inactive()));
@@ -1828,12 +1849,13 @@ pub async fn revoke_handler(
 
     if raw.starts_with("ca_rt_") {
         let rt_hash = sha256_hex(raw);
-        if let Some(row) =
-            sqlx::query("SELECT family_id, client_id, user_id FROM ca_refresh_tokens WHERE token_hash = ?")
-                .bind(&rt_hash)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(db_err)?
+        if let Some(row) = sqlx::query(
+            "SELECT family_id, client_id, user_id FROM ca_refresh_tokens WHERE token_hash = ?",
+        )
+        .bind(&rt_hash)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(db_err)?
         {
             let rt_cid: String = row.get("client_id");
             if rt_cid == client.client_id {
@@ -1936,9 +1958,14 @@ async fn perform_rp_logout(
     }
 
     let mut redirect_target = "/?view=login&logged_out=1".to_string();
-    if let (Some(post_uri), Some(cid)) = (q.post_logout_redirect_uri.as_deref(), verified_client_id.as_deref())
-        && let Some(client) = load_client(&state.pool, cid).await?
-        && client.post_logout_redirect_uris.iter().any(|u| u == post_uri)
+    if let (Some(post_uri), Some(cid)) = (
+        q.post_logout_redirect_uri.as_deref(),
+        verified_client_id.as_deref(),
+    ) && let Some(client) = load_client(&state.pool, cid).await?
+        && client
+            .post_logout_redirect_uris
+            .iter()
+            .any(|u| u == post_uri)
         && let Ok(mut parsed) = Url::parse(post_uri)
     {
         if let Some(ref st) = q.state {
@@ -2076,7 +2103,9 @@ pub async fn dcr_register_handler(
                 "OAuth 2.1 forbids or does not support grant_type '{gt}'"
             ))));
         }
-        if gt == "client_credentials" && (!policy.allow_client_credentials || client_type != "confidential") {
+        if gt == "client_credentials"
+            && (!policy.allow_client_credentials || client_type != "confidential")
+        {
             return Err(ApiError(AuthError::InvalidClientMetadata(
                 "client_credentials grant is not allowed by DCR policy or client_type".into(),
             )));
@@ -2114,7 +2143,8 @@ pub async fn dcr_register_handler(
     }
 
     let policy_allowed: HashSet<&str> = policy.default_allowed_scopes.split_whitespace().collect();
-    let final_scope = if let Some(req_scope) = req.scope.as_deref().filter(|s| !s.trim().is_empty()) {
+    let final_scope = if let Some(req_scope) = req.scope.as_deref().filter(|s| !s.trim().is_empty())
+    {
         let mut list = Vec::new();
         for sc in req_scope.split_whitespace() {
             if !policy_allowed.contains(sc) {

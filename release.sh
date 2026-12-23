@@ -39,8 +39,10 @@ echo "$NEXT_VER" > "$VERSION_FILE"
 sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${NEXT_VER}\"/" Cargo.toml
 
 cargo check --workspace
-cargo test --workspace
-cargo build --release -p auth-server
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked -p auth-server
 
 git add -A
 MSG="chore(release): v${NEXT_VER}${CUSTOM_MSG:+ - ${CUSTOM_MSG}}"
@@ -49,7 +51,7 @@ git tag -a "v${NEXT_VER}" -m "$MSG"
 
 if git remote get-url "$REMOTE" >/dev/null 2>&1; then
   BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-  git push "$REMOTE" "$BRANCH"
+  git push -u "$REMOTE" "$BRANCH"
   git push "$REMOTE" "v${NEXT_VER}"
 fi
 

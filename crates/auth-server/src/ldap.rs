@@ -909,9 +909,9 @@ fn parse_filter_expr(s: &str) -> Result<(Vec<u8>, &str), AuthError> {
         .ok_or_else(|| AuthError::InvalidRequest("LDAP 过滤条件缺少闭合 ')'".into()))?;
     let item_str = &inner_start[..close_idx];
     let rest = &inner_start[close_idx + 1..];
-    let (attr, raw_val) = item_str.split_once('=').ok_or_else(|| {
-        AuthError::InvalidRequest(format!("LDAP 过滤项缺少 '=': '({item_str})'"))
-    })?;
+    let (attr, raw_val) = item_str
+        .split_once('=')
+        .ok_or_else(|| AuthError::InvalidRequest(format!("LDAP 过滤项缺少 '=': '({item_str})'")))?;
     let attr = attr.trim();
     if attr.is_empty() {
         return Err(AuthError::InvalidRequest("LDAP 过滤属性名不能为空".into()));

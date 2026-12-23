@@ -9,7 +9,9 @@ use p256::{
 };
 use rsa::{
     BigUint, RsaPrivateKey, RsaPublicKey,
-    pkcs1v15::{Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey},
+    pkcs1v15::{
+        Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
+    },
     traits::PublicKeyParts as _,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -87,7 +89,11 @@ pub struct GeneratedKeyPair {
 
 pub fn generate_keypair(alg: SigningAlgorithm) -> Result<GeneratedKeyPair, AuthError> {
     let short_id = Uuid::new_v4().simple().to_string();
-    let kid = format!("ca-{}-{}", alg.as_str().to_ascii_lowercase(), &short_id[..12]);
+    let kid = format!(
+        "ca-{}-{}",
+        alg.as_str().to_ascii_lowercase(),
+        &short_id[..12]
+    );
     match alg {
         SigningAlgorithm::RS256 => {
             let mut rng = rand::thread_rng();
@@ -272,7 +278,9 @@ pub fn verify_jwt_with_jwk<T: DeserializeOwned>(token: &str, jwk: &Jwk) -> Resul
                 .map_err(|_| AuthError::Unauthorized("Invalid RS256 signature length".into()))?;
             verifying_key
                 .verify(signing_input.as_bytes(), &signature)
-                .map_err(|_| AuthError::Unauthorized("RS256 JWT signature verification failed".into()))?;
+                .map_err(|_| {
+                    AuthError::Unauthorized("RS256 JWT signature verification failed".into())
+                })?;
         }
         "ES256" => {
             let x_b64 = jwk
@@ -305,7 +313,9 @@ pub fn verify_jwt_with_jwk<T: DeserializeOwned>(token: &str, jwk: &Jwk) -> Resul
                 .map_err(|_| AuthError::Unauthorized("Invalid ES256 signature format".into()))?;
             verifying_key
                 .verify(signing_input.as_bytes(), &signature)
-                .map_err(|_| AuthError::Unauthorized("ES256 JWT signature verification failed".into()))?;
+                .map_err(|_| {
+                    AuthError::Unauthorized("ES256 JWT signature verification failed".into())
+                })?;
         }
         other => {
             return Err(AuthError::Unauthorized(format!(
@@ -327,11 +337,9 @@ pub fn verify_jwt_with_jwks<T: DeserializeOwned>(
 ) -> Result<(JwtHeader, T), AuthError> {
     let header = decode_jwt_header(token)?;
     if let Some(ref kid) = header.kid {
-        let jwk = jwks
-            .keys
-            .iter()
-            .find(|k| k.kid == *kid)
-            .ok_or_else(|| AuthError::Unauthorized(format!("Signing key kid '{kid}' not found in JWKS")))?;
+        let jwk = jwks.keys.iter().find(|k| k.kid == *kid).ok_or_else(|| {
+            AuthError::Unauthorized(format!("Signing key kid '{kid}' not found in JWKS"))
+        })?;
         let claims = verify_jwt_with_jwk(token, jwk)?;
         return Ok((header, claims));
     }

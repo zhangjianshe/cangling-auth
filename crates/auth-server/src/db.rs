@@ -2,11 +2,11 @@ use std::{path::Path, str::FromStr, time::Duration};
 
 use argon2::{
     Argon2,
-    password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString, rand_core::OsRng},
+    password_hash::{
+        PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString, rand_core::OsRng,
+    },
 };
-use auth_core::{
-    AuthError, DcrPolicyConfig, SigningAlgorithm, generate_keypair, sha256_hex,
-};
+use auth_core::{AuthError, DcrPolicyConfig, SigningAlgorithm, generate_keypair, sha256_hex};
 use chrono::Utc;
 use sqlx::{
     Row, SqlitePool,
@@ -108,7 +108,9 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), AuthError> {
         sqlx::raw_sql(MIGRATION_0001_SQL)
             .execute(pool)
             .await
-            .map_err(|e| AuthError::Internal(format!("Apply migration {MIGRATION_0001_NAME} failed: {e}")))?;
+            .map_err(|e| {
+                AuthError::Internal(format!("Apply migration {MIGRATION_0001_NAME} failed: {e}"))
+            })?;
 
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -170,7 +172,11 @@ async fn seed_defaults(pool: &SqlitePool, cfg: &BootstrapConfig) -> Result<(), A
         ("email", "读取您的电子邮箱及验证状态", 1),
         ("roles", "读取您在苍灵平台所属的角色列表", 1),
         ("org", "读取您所属的组织与租户信息", 1),
-        ("offline_access", "签发轮换式 Refresh Token 以保持离线长会话", 0),
+        (
+            "offline_access",
+            "签发轮换式 Refresh Token 以保持离线长会话",
+            0,
+        ),
         ("catalog:read", "检索苍灵空间编目元数据与瓦片预览", 0),
         ("catalog:write", "推送空间影像入库与编辑模型数据集", 0),
         ("data:worker", "作为预处理计算终端拉取与上报流水线任务", 0),
@@ -311,8 +317,8 @@ async fn seed_defaults(pool: &SqlitePool, cfg: &BootstrapConfig) -> Result<(), A
             .await
             .map_err(db_err)?;
     if existing_dcr.is_none() {
-        let default_dcr = serde_json::to_string(&DcrPolicyConfig::default())
-            .unwrap_or_else(|_| "{}".into());
+        let default_dcr =
+            serde_json::to_string(&DcrPolicyConfig::default()).unwrap_or_else(|_| "{}".into());
         sqlx::query(
             "INSERT INTO ca_system_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)",
         )
@@ -362,6 +368,7 @@ pub fn verify_password(plain: &str, password_hash: &str) -> bool {
         .is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn write_audit_log(
     pool: &SqlitePool,
     event_type: &str,
