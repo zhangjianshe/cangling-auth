@@ -21,10 +21,12 @@ use crate::{
         load_user_with_claims, save_json_setting, verify_password, write_audit_log,
     },
     ldap::{
-        LdapAuthConfig, LdapAuthPublicView, LdapTestResult, authenticate_ldap_user,
-        change_own_ldap_password, create_ldap_directory_user, delete_ldap_directory_user,
-        fetch_all_ldap_users, set_ldap_directory_password, test_ldap_connection,
-        update_ldap_directory_user,
+        LdapAuthConfig, LdapAuthPublicView, LdapDirectorySnapshot, LdapTestResult,
+        authenticate_ldap_user, change_own_ldap_password, create_ldap_directory_user,
+        delete_ldap_directory_user, delete_ldap_organizational_unit,
+        ensure_ldap_organizational_unit, escape_ldap_dn_value, fetch_ldap_directory_snapshot,
+        probe_ldap_users_root_dn, set_ldap_directory_password, split_ldap_dn_parent,
+        test_ldap_connection, update_ldap_directory_user,
     },
     oidc::revoke_refresh_family,
     state::{
@@ -333,15 +335,44 @@ async fn sync_ldap_user_into_db(
         None
     };
 
-    let org_exists: Option<String> =
+    let default_org_exists: Option<String> =
         sqlx::query_scalar("SELECT id FROM ca_organizations WHERE id = ?")
             .bind(&cfg.default_org_id)
             .fetch_optional(pool)
             .await
             .map_err(db_err)?;
-    let org_id = org_exists.as_deref();
+
+    // Resolve organization from user's parent LDAP sub-OU DN if mapped in ca_organizations
+    let parent_ou_org: Option<String> =
+        if let Some((_, parent_dn)) = split_ldap_dn_parent(&ldap_user.dn) {
+            sqlx::query_scalar(
+                "SELECT id FROM ca_organizations WHERE LOWER(ldap_ou_dn) = LOWER(?) LIMIT 1",
+            )
+            .bind(parent_dn)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            None
+        };
+    let resolved_org_id: Option<&str> = parent_ou_org.as_deref().or(default_org_exists.as_deref());
 
     let (user_id, is_created) = if let Some(id) = current_id {
+        // If user lives in a mapped LDAP sub-OU, update their org_id to that sub-org;
+        // if user moved back to root ou=users (parent_ou_org is None) and their previous org had an ldap_ou_dn, reset to default_org_id.
+        let prev_org_has_ou: bool = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT o.ldap_ou_dn FROM ca_users u LEFT JOIN ca_organizations o ON o.id = u.org_id WHERE u.id = ?",
+        )
+        .bind(&id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?
+        .flatten()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+        let should_override_org = parent_ou_org.is_some() || prev_org_has_ou;
+
         sqlx::query(
             r#"
             UPDATE ca_users
@@ -349,6 +380,7 @@ async fn sync_ldap_user_into_db(
                 email = COALESCE(?, email),
                 email_verified = CASE WHEN ? IS NOT NULL THEN 1 ELSE email_verified END,
                 phone = CASE WHEN (phone IS NULL OR phone = '') AND ? IS NOT NULL THEN ? ELSE phone END,
+                org_id = CASE WHEN ? THEN ? ELSE COALESCE(org_id, ?) END,
                 ldap_dn = ?,
                 updated_at = ?
             WHERE id = ?
@@ -359,6 +391,9 @@ async fn sync_ldap_user_into_db(
         .bind(safe_email)
         .bind(ldap_user.phone.as_deref())
         .bind(ldap_user.phone.as_deref())
+        .bind(should_override_org)
+        .bind(resolved_org_id)
+        .bind(default_org_exists.as_deref())
         .bind(&ldap_user.dn)
         .bind(&now)
         .bind(&id)
@@ -389,7 +424,7 @@ async fn sync_ldap_user_into_db(
         )
         .bind(ldap_user.phone.as_deref().unwrap_or(""))
         .bind(&ldap_user.dn)
-        .bind(org_id)
+        .bind(resolved_org_id)
         .bind(&now)
         .bind(&now)
         .execute(pool)
@@ -564,6 +599,7 @@ pub async fn update_my_profile_handler(
                 payload.display_name.trim(),
                 email_clean,
                 Some(phone_trimmed),
+                None,
             )
             .await?;
             next_ldap_dn = Some(resolved_dn);
@@ -937,46 +973,123 @@ pub async fn admin_overview_handler(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UserListQuery {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
     pub q: Option<String>,
+    pub org_id: Option<String>,
+    pub auth_source: Option<String>,
 }
 
 pub async fn admin_list_users_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<UserListQuery>,
-) -> Result<Json<Vec<UserView>>, ApiError> {
+) -> Result<Json<PaginatedUsers>, ApiError> {
     let _admin = require_admin(&state, &headers).await?;
+    let page_size = query.page_size.unwrap_or(15).clamp(5, 100);
     let kw = query
         .q
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
+    let org_filter = query
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let src_filter = query
+        .auth_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "local" | "ldap"));
 
-    let ids: Vec<String> = if let Some(pattern) = kw {
-        sqlx::query_scalar(
-            "SELECT id FROM ca_users WHERE username LIKE ? OR display_name LIKE ? OR email LIKE ? ORDER BY created_at DESC",
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE org_tree(id) AS (
+            SELECT ? WHERE ? IS NOT NULL
+            UNION ALL
+            SELECT o.id FROM ca_organizations o JOIN org_tree t ON o.parent_id = t.id
         )
-        .bind(&pattern)
-        .bind(&pattern)
-        .bind(&pattern)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(db_err)?
-    } else {
-        sqlx::query_scalar("SELECT id FROM ca_users ORDER BY created_at DESC")
-            .fetch_all(&state.pool)
-            .await
-            .map_err(db_err)?
-    };
+        SELECT COUNT(*) FROM ca_users
+        WHERE (? IS NULL OR auth_source = ?)
+          AND (? IS NULL OR org_id IN (SELECT id FROM org_tree))
+          AND (
+            ? IS NULL
+            OR username LIKE ?
+            OR display_name LIKE ?
+            OR COALESCE(email, '') LIKE ?
+            OR COALESCE(ldap_dn, '') LIKE ?
+          )
+        "#,
+    )
+    .bind(org_filter)
+    .bind(org_filter)
+    .bind(src_filter)
+    .bind(src_filter)
+    .bind(org_filter)
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(db_err)?;
 
-    let mut users = Vec::with_capacity(ids.len());
+    let total_pages = ((total + page_size - 1) / page_size).max(1);
+    let page = query.page.unwrap_or(1).max(1).min(total_pages);
+    let offset = (page - 1) * page_size;
+
+    let ids: Vec<String> = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE org_tree(id) AS (
+            SELECT ? WHERE ? IS NOT NULL
+            UNION ALL
+            SELECT o.id FROM ca_organizations o JOIN org_tree t ON o.parent_id = t.id
+        )
+        SELECT id FROM ca_users
+        WHERE (? IS NULL OR auth_source = ?)
+          AND (? IS NULL OR org_id IN (SELECT id FROM org_tree))
+          AND (
+            ? IS NULL
+            OR username LIKE ?
+            OR display_name LIKE ?
+            OR COALESCE(email, '') LIKE ?
+            OR COALESCE(ldap_dn, '') LIKE ?
+          )
+        ORDER BY CASE WHEN auth_source = 'local' THEN 0 ELSE 1 END, username COLLATE NOCASE ASC, created_at DESC
+        LIMIT ? OFFSET ?
+        "#,
+    )
+    .bind(org_filter)
+    .bind(org_filter)
+    .bind(src_filter)
+    .bind(src_filter)
+    .bind(org_filter)
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(kw.as_deref())
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let mut items = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(u) = load_user_with_claims(&state.pool, &id).await? {
-            users.push(u);
+            items.push(u);
         }
     }
-    Ok(Json(users))
+    Ok(Json(PaginatedUsers {
+        total,
+        page,
+        page_size,
+        items,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1068,6 +1181,20 @@ pub async fn admin_create_user_handler(
 
     let (effective_username, pwd_hash, ldap_dn, default_roles) = if source == "ldap" {
         let ldap_cfg = state.ldap_config.read().await.clone();
+        // Look up mapped LDAP sub-OU DN for the selected organization (if any)
+        let target_ou_dn: Option<String> = if let Some(oid) = org_clean {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT ldap_ou_dn FROM ca_organizations WHERE id = ?",
+            )
+            .bind(oid)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?
+            .flatten()
+            .filter(|s: &String| !s.trim().is_empty())
+        } else {
+            None
+        };
         let created_ldap = create_ldap_directory_user(
             &ldap_cfg,
             username,
@@ -1075,6 +1202,7 @@ pub async fn admin_create_user_handler(
             payload.display_name.as_deref(),
             email_clean,
             Some(phone_clean),
+            target_ou_dn.as_deref(),
         )
         .await?;
         let def_role = if ldap_cfg.default_role.trim().is_empty() {
@@ -1265,6 +1393,19 @@ pub async fn admin_update_user_handler(
     let mut next_ldap_dn = current_ldap_dn.clone();
     if current_source == "ldap" && payload.sync_to_ldap {
         let ldap_cfg = state.ldap_config.read().await.clone();
+        let desired_ou: String = if let Some(oid) = org_clean {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT ldap_ou_dn FROM ca_organizations WHERE id = ?",
+            )
+            .bind(oid)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?
+            .flatten()
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let resolved_dn = update_ldap_directory_user(
             &ldap_cfg,
             current_ldap_dn.as_deref(),
@@ -1272,6 +1413,7 @@ pub async fn admin_update_user_handler(
             payload.display_name.trim(),
             email_clean,
             Some(phone_clean),
+            Some(desired_ou.as_str()),
         )
         .await?;
         next_ldap_dn = Some(resolved_dn);
@@ -1477,7 +1619,7 @@ pub async fn admin_delete_user_handler(
     ))
 }
 
-// --- Organizations CRUD ---
+// --- Hierarchical Organizations & LDAP Sub-OU Bidirectional Mapping ---
 
 pub async fn admin_list_orgs_handler(
     State(state): State<AppState>,
@@ -1486,10 +1628,10 @@ pub async fn admin_list_orgs_handler(
     let _admin = require_admin(&state, &headers).await?;
     let rows = sqlx::query(
         r#"
-        SELECT o.id, o.slug, o.name, o.description, o.created_at,
+        SELECT o.id, o.slug, o.name, o.description, o.parent_id, o.ldap_ou_dn, o.created_at,
                (SELECT COUNT(*) FROM ca_users u WHERE u.org_id = o.id) AS member_count
         FROM ca_organizations o
-        ORDER BY o.created_at ASC
+        ORDER BY CASE WHEN o.id = 'org-cangling' THEN 0 ELSE 1 END, o.created_at ASC
         "#,
     )
     .fetch_all(&state.pool)
@@ -1503,6 +1645,8 @@ pub async fn admin_list_orgs_handler(
                 slug: r.get("slug"),
                 name: r.get("name"),
                 description: r.get("description"),
+                parent_id: r.get("parent_id"),
+                ldap_ou_dn: r.get("ldap_ou_dn"),
                 member_count: r.get("member_count"),
                 created_at: r.get("created_at"),
             })
@@ -1515,6 +1659,10 @@ pub struct OrgPayload {
     pub slug: String,
     pub name: String,
     pub description: Option<String>,
+    pub parent_id: Option<String>,
+    pub ldap_ou_dn: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_ldap_ou: bool,
 }
 
 pub async fn admin_create_org_handler(
@@ -1522,59 +1670,377 @@ pub async fn admin_create_org_handler(
     headers: HeaderMap,
     Json(payload): Json<OrgPayload>,
 ) -> Result<(StatusCode, Json<OrganizationView>), ApiError> {
-    let _admin = require_admin(&state, &headers).await?;
-    let slug = payload.slug.trim().to_ascii_lowercase();
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let slug: String = payload
+        .slug
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
     if slug.len() < 2 {
         return Err(ApiError(AuthError::InvalidRequest(
-            "组织标识 slug 至少 2 个字符".into(),
+            "组织标识 slug 至少需要 2 个英文/数字/短横线字符".into(),
         )));
     }
+    let name_trimmed = payload.name.trim();
+    if name_trimmed.is_empty() {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "组织名称不能为空".into(),
+        )));
+    }
+
+    let parent_clean = payload
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut parent_slug: Option<String> = None;
+    let mut parent_ldap_ou: Option<String> = None;
+    if let Some(pid) = parent_clean {
+        let prow =
+            sqlx::query("SELECT slug, ldap_ou_dn FROM ca_organizations WHERE id = ? LIMIT 1")
+                .bind(pid)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| AuthError::InvalidRequest(format!("上级父组织 '{pid}' 不存在")))?;
+        parent_slug = Some(prow.get("slug"));
+        parent_ldap_ou = prow
+            .get::<Option<String>, _>("ldap_ou_dn")
+            .filter(|s| !s.trim().is_empty());
+    }
+
     let id = format!("org-{slug}");
+    let dup_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM ca_organizations WHERE id = ? OR slug = ? LIMIT 1")
+            .bind(&id)
+            .bind(&slug)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+    if dup_exists.is_some() {
+        return Err(ApiError(AuthError::Conflict(format!(
+            "组织标识 '{slug}' 已存在"
+        ))));
+    }
+
+    let explicit_ou = payload
+        .ldap_ou_dn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let ldap_cfg = state.ldap_config.read().await.clone();
+    let effective_ldap_ou_dn = if let Some(custom_dn) = explicit_ou {
+        if payload.sync_ldap_ou
+            && !ldap_cfg.url.trim().is_empty()
+            && !ldap_cfg.manager_dn.trim().is_empty()
+        {
+            ensure_ldap_organizational_unit(&ldap_cfg, &custom_dn, Some(name_trimmed)).await?;
+        }
+        Some(custom_dn)
+    } else if payload.sync_ldap_ou
+        && !ldap_cfg.url.trim().is_empty()
+        && !ldap_cfg.base_dn.trim().is_empty()
+    {
+        let parent_container = if let Some(p_ou) = parent_ldap_ou {
+            p_ou
+        } else {
+            match probe_ldap_users_root_dn(&ldap_cfg).await {
+                Ok(root) => root,
+                Err(_) => format!("ou=users,{}", ldap_cfg.base_dn.trim()),
+            }
+        };
+        let local_segment = if let Some(ref pslug) = parent_slug {
+            slug.strip_prefix(&format!("{pslug}-"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&slug)
+        } else {
+            &slug
+        };
+        let computed = format!(
+            "ou={},{}",
+            escape_ldap_dn_value(local_segment),
+            parent_container
+        );
+        if !ldap_cfg.manager_dn.trim().is_empty() {
+            ensure_ldap_organizational_unit(&ldap_cfg, &computed, Some(name_trimmed)).await?;
+        }
+        Some(computed)
+    } else {
+        None
+    };
+
     let now = Utc::now().to_rfc3339();
     let desc = payload.description.unwrap_or_default();
     sqlx::query(
-        "INSERT INTO ca_organizations (id, slug, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        r#"
+        INSERT INTO ca_organizations (id, slug, name, description, parent_id, ldap_ou_dn, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
     )
     .bind(&id)
     .bind(&slug)
-    .bind(payload.name.trim())
+    .bind(name_trimmed)
     .bind(desc.trim())
+    .bind(parent_clean)
+    .bind(effective_ldap_ou_dn.as_deref())
     .bind(&now)
     .bind(&now)
     .execute(&state.pool)
     .await
     .map_err(db_err)?;
 
+    write_audit_log(
+        &state.pool,
+        "admin.org_created",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({
+            "org_id": id,
+            "parent_id": parent_clean,
+            "ldap_ou_dn": effective_ldap_ou_dn
+        }),
+    )
+    .await;
+
     Ok((
         StatusCode::CREATED,
         Json(OrganizationView {
             id,
             slug,
-            name: payload.name.trim().to_string(),
+            name: name_trimmed.to_string(),
             description: desc.trim().to_string(),
+            parent_id: parent_clean.map(str::to_string),
+            ldap_ou_dn: effective_ldap_ou_dn,
             member_count: 0,
             created_at: now,
         }),
     ))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateOrgPayload {
+    pub name: String,
+    pub description: Option<String>,
+    pub parent_id: Option<String>,
+    pub ldap_ou_dn: Option<String>,
+    #[serde(default = "default_true")]
+    pub sync_ldap_ou: bool,
+}
+
+pub async fn admin_update_org_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org_id): Path<String>,
+    Json(payload): Json<UpdateOrgPayload>,
+) -> Result<Json<OrganizationView>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let existing =
+        sqlx::query("SELECT slug, created_at FROM ca_organizations WHERE id = ? LIMIT 1")
+            .bind(&org_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| AuthError::NotFound("组织不存在".into()))?;
+    let slug: String = existing.get("slug");
+    let created_at: String = existing.get("created_at");
+
+    let name_trimmed = payload.name.trim();
+    if name_trimmed.is_empty() {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "组织名称不能为空".into(),
+        )));
+    }
+
+    let parent_clean = payload
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if org_id == "org-cangling" && parent_clean.is_some() {
+        return Err(ApiError(AuthError::Conflict(
+            "默认根组织 org-cangling 不能设为其他组织的子组织".into(),
+        )));
+    }
+    if let Some(pid) = parent_clean {
+        if pid == org_id {
+            return Err(ApiError(AuthError::Conflict(
+                "不能将组织自身设为父组织".into(),
+            )));
+        }
+        // Prevent circular parent chains
+        let creates_cycle: Option<i64> = sqlx::query_scalar(
+            r#"
+            WITH RECURSIVE descendants(id) AS (
+                SELECT id FROM ca_organizations WHERE parent_id = ?
+                UNION ALL
+                SELECT o.id FROM ca_organizations o JOIN descendants d ON o.parent_id = d.id
+            )
+            SELECT 1 FROM descendants WHERE id = ? LIMIT 1
+            "#,
+        )
+        .bind(&org_id)
+        .bind(pid)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(db_err)?;
+        if creates_cycle.is_some() {
+            return Err(ApiError(AuthError::Conflict(
+                "不能将下级子组织设为当前组织的父组织（循环层级）".into(),
+            )));
+        }
+    }
+
+    let ou_clean = payload
+        .ldap_ou_dn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if payload.sync_ldap_ou
+        && let Some(ref dn) = ou_clean
+    {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        if !ldap_cfg.url.trim().is_empty() && !ldap_cfg.manager_dn.trim().is_empty() {
+            ensure_ldap_organizational_unit(&ldap_cfg, dn, Some(name_trimmed)).await?;
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let desc = payload.description.unwrap_or_default();
+    sqlx::query(
+        r#"
+        UPDATE ca_organizations
+        SET name = ?, description = ?, parent_id = ?, ldap_ou_dn = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(name_trimmed)
+    .bind(desc.trim())
+    .bind(parent_clean)
+    .bind(ou_clean.as_deref())
+    .bind(&now)
+    .bind(&org_id)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ca_users WHERE org_id = ?")
+        .bind(&org_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.org_updated",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({
+            "org_id": org_id,
+            "parent_id": parent_clean,
+            "ldap_ou_dn": ou_clean
+        }),
+    )
+    .await;
+
+    Ok(Json(OrganizationView {
+        id: org_id,
+        slug,
+        name: name_trimmed.to_string(),
+        description: desc.trim().to_string(),
+        parent_id: parent_clean.map(str::to_string),
+        ldap_ou_dn: ou_clean,
+        member_count,
+        created_at,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteOrgQuery {
+    #[serde(default)]
+    pub delete_remote_ldap_ou: bool,
+}
+
 pub async fn admin_delete_org_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(org_id): Path<String>,
+    Query(query): Query<DeleteOrgQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _admin = require_admin(&state, &headers).await?;
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
     if org_id == "org-cangling" {
         return Err(ApiError(AuthError::Conflict(
             "默认根组织 org-cangling 不可删除".into(),
         )));
     }
+    let child_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_organizations WHERE parent_id = ?")
+            .bind(&org_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+    if child_count > 0 {
+        return Err(ApiError(AuthError::Conflict(format!(
+            "该组织下仍包含 {child_count} 个子组织，请先删除或调整下级子组织"
+        ))));
+    }
+
+    let ldap_ou_dn: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT ldap_ou_dn FROM ca_organizations WHERE id = ?",
+    )
+    .bind(&org_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(db_err)?
+    .flatten()
+    .filter(|s: &String| !s.trim().is_empty());
+
+    let mut deleted_remote_ou = false;
+    if query.delete_remote_ldap_ou
+        && let Some(ref ou_dn) = ldap_ou_dn
+    {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        delete_ldap_organizational_unit(&ldap_cfg, ou_dn).await?;
+        deleted_remote_ou = true;
+    }
+
     sqlx::query("DELETE FROM ca_organizations WHERE id = ?")
         .bind(&org_id)
         .execute(&state.pool)
         .await
         .map_err(db_err)?;
-    Ok(Json(json!({ "ok": true })))
+
+    write_audit_log(
+        &state.pool,
+        "admin.org_deleted",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "org_id": org_id, "deleted_remote_ldap_ou": deleted_remote_ou }),
+    )
+    .await;
+
+    Ok(Json(
+        json!({ "ok": true, "deleted_remote_ldap_ou": deleted_remote_ou }),
+    ))
 }
 
 // --- Roles & Scopes ---
@@ -2573,12 +3039,183 @@ pub struct SyncLdapPayload {
 pub struct LdapSyncResult {
     pub ok: bool,
     pub latency_ms: u64,
+    pub orgs_created_count: usize,
+    pub orgs_updated_count: usize,
     pub total_found: usize,
     pub created_count: usize,
     pub updated_count: usize,
     pub skipped_count: usize,
     pub skipped_details: Vec<String>,
     pub message: String,
+}
+
+fn sanitize_org_slug_candidate(raw: &str) -> String {
+    let mut s: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if s.len() < 2 {
+        let hash_suffix = &sha256_hex(raw)[..6];
+        s = if s.is_empty() {
+            format!("ou-{hash_suffix}")
+        } else {
+            format!("{s}-{hash_suffix}")
+        };
+    }
+    s
+}
+
+async fn sync_ldap_ous_into_orgs(
+    pool: &sqlx::SqlitePool,
+    cfg: &LdapAuthConfig,
+    snap: &LdapDirectorySnapshot,
+) -> Result<(usize, usize), AuthError> {
+    let now = Utc::now().to_rfc3339();
+    let root_lower = snap.users_root_dn.to_ascii_lowercase();
+    let under_root_suffix = format!(",{root_lower}");
+
+    // Collect all container DNs (and their ancestors) that actually hold person entries
+    let mut person_containers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for u in &snap.users {
+        let mut cur = u.dn.as_str();
+        while let Some((_, parent)) = split_ldap_dn_parent(cur) {
+            person_containers.insert(parent.to_ascii_lowercase());
+            cur = parent;
+        }
+    }
+
+    let default_root_org: Option<String> =
+        sqlx::query_scalar("SELECT id FROM ca_organizations WHERE id = ?")
+            .bind(&cfg.default_org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+
+    let mut created = 0_usize;
+    let mut updated = 0_usize;
+
+    for ou in &snap.ous {
+        let dn_lower = ou.dn.to_ascii_lowercase();
+        if dn_lower == root_lower {
+            continue;
+        }
+        let is_under_users_root = dn_lower.ends_with(&under_root_suffix);
+        let holds_persons = person_containers.contains(&dn_lower);
+        if !is_under_users_root && !holds_persons {
+            continue;
+        }
+
+        // Determine parent organization in ca_organizations
+        let parent_org_row = if ou.parent_dn.eq_ignore_ascii_case(&snap.users_root_dn) {
+            if let Some(ref def_id) = default_root_org {
+                sqlx::query("SELECT id, slug FROM ca_organizations WHERE id = ? LIMIT 1")
+                    .bind(def_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(db_err)?
+            } else {
+                None
+            }
+        } else {
+            sqlx::query(
+                "SELECT id, slug FROM ca_organizations WHERE LOWER(ldap_ou_dn) = LOWER(?) LIMIT 1",
+            )
+            .bind(&ou.parent_dn)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?
+        };
+
+        let parent_org_id: Option<String> = parent_org_row
+            .as_ref()
+            .map(|r| r.get("id"))
+            .or_else(|| default_root_org.clone());
+        let parent_org_slug: Option<String> = parent_org_row.as_ref().map(|r| r.get("slug"));
+
+        let existing_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM ca_organizations WHERE LOWER(ldap_ou_dn) = LOWER(?) LIMIT 1",
+        )
+        .bind(&ou.dn)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+
+        let display_title = ou
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ou.ou);
+
+        if let Some(oid) = existing_id {
+            sqlx::query(
+                "UPDATE ca_organizations SET parent_id = COALESCE(parent_id, ?), updated_at = ? WHERE id = ?",
+            )
+            .bind(parent_org_id.as_deref())
+            .bind(&now)
+            .bind(&oid)
+            .execute(pool)
+            .await
+            .map_err(db_err)?;
+            updated += 1;
+        } else {
+            let base_slug = sanitize_org_slug_candidate(&ou.ou);
+            let mut candidate_slug = base_slug.clone();
+            if let Some(ref pslug) = parent_org_slug
+                && pslug != "cangling"
+            {
+                candidate_slug = format!("{pslug}-{base_slug}");
+            }
+            // Ensure slug uniqueness
+            let mut suffix = 1_usize;
+            loop {
+                let try_id = format!("org-{candidate_slug}");
+                let taken: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM ca_organizations WHERE id = ? OR slug = ? LIMIT 1",
+                )
+                .bind(&try_id)
+                .bind(&candidate_slug)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+                if taken.is_none() {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO ca_organizations (id, slug, name, description, parent_id, ldap_ou_dn, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        "#,
+                    )
+                    .bind(&try_id)
+                    .bind(&candidate_slug)
+                    .bind(display_title)
+                    .bind(format!("从 LDAP 子目录 {} 同步", ou.dn))
+                    .bind(parent_org_id.as_deref())
+                    .bind(&ou.dn)
+                    .bind(&now)
+                    .bind(&now)
+                    .execute(pool)
+                    .await
+                    .map_err(db_err)?;
+                    break;
+                }
+                suffix += 1;
+                candidate_slug = format!("{base_slug}-{suffix}");
+            }
+            created += 1;
+        }
+    }
+
+    Ok((created, updated))
 }
 
 /// `POST /api/v1/admin/ldap/sync`
@@ -2626,12 +3263,16 @@ pub async fn admin_sync_ldap_handler(
     };
 
     let started = std::time::Instant::now();
-    let (directory_users, mut skipped_details) = fetch_all_ldap_users(&effective_cfg).await?;
-    let total_found = directory_users.len() + skipped_details.len();
+    let snapshot = fetch_ldap_directory_snapshot(&effective_cfg).await?;
+    let (orgs_created_count, orgs_updated_count) =
+        sync_ldap_ous_into_orgs(&state.pool, &effective_cfg, &snapshot).await?;
+
+    let mut skipped_details = snapshot.skipped;
+    let total_found = snapshot.users.len() + skipped_details.len();
     let mut created_count = 0_usize;
     let mut updated_count = 0_usize;
 
-    for u in &directory_users {
+    for u in &snapshot.users {
         match sync_ldap_user_into_db(&state.pool, &effective_cfg, u).await {
             Ok(LdapUpsertOutcome::Created(_)) => created_count += 1,
             Ok(LdapUpsertOutcome::Updated(_)) => updated_count += 1,
@@ -2649,13 +3290,22 @@ pub async fn admin_sync_ldap_handler(
 
     let skipped_count = skipped_details.len();
     let latency_ms = started.elapsed().as_millis() as u64;
+    let org_note = if orgs_created_count > 0 || orgs_updated_count > 0 {
+        format!(
+            "，同步子组织 {} 个（新增 {}）",
+            orgs_created_count + orgs_updated_count,
+            orgs_created_count
+        )
+    } else {
+        String::new()
+    };
     let skip_note = if skipped_count > 0 {
         format!("，跳过 {skipped_count} 个冲突/异常条目")
     } else {
         String::new()
     };
     let message = format!(
-        "LDAP 目录同步完成 ({latency_ms} ms)：共检索到 {total_found} 个条目，新增 {created_count} 个账号，更新 {updated_count} 个账号{skip_note}"
+        "LDAP 目录同步完成 ({latency_ms} ms)：共检索到 {total_found} 个账号，新增 {created_count} 个，更新 {updated_count} 个{org_note}{skip_note}"
     );
 
     write_audit_log(
@@ -2667,6 +3317,8 @@ pub async fn admin_sync_ldap_handler(
         &ip,
         "success",
         json!({
+            "orgs_created_count": orgs_created_count,
+            "orgs_updated_count": orgs_updated_count,
             "total_found": total_found,
             "created_count": created_count,
             "updated_count": updated_count,
@@ -2679,6 +3331,8 @@ pub async fn admin_sync_ldap_handler(
     Ok(Json(LdapSyncResult {
         ok: true,
         latency_ms,
+        orgs_created_count,
+        orgs_updated_count,
         total_found,
         created_count,
         updated_count,

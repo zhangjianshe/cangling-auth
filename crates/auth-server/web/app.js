@@ -9,6 +9,10 @@
     auditPage: 1,
     auditOutcome: '',
     userSearch: '',
+    userPage: 1,
+    userOrgFilter: '',
+    userSourceFilter: '',
+    usersOrgsSubTab: 'users',
     ldapSubTab: 'config',
     ldapUserPage: 1,
     ldapUserSearch: '',
@@ -638,22 +642,120 @@
     });
   }
 
-  /* Tab 2: Users & Organizations */
+  /* Hierarchical Organization Tree Helpers */
+  function buildOrgTreeFlat(orgs) {
+    const byId = new Map(orgs.map((o) => [o.id, o]));
+    const childrenMap = new Map();
+    const roots = [];
+    orgs.forEach((o) => {
+      const pid = o.parent_id && byId.has(o.parent_id) && o.parent_id !== o.id ? o.parent_id : null;
+      if (!pid) {
+        roots.push(o);
+      } else {
+        if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+        childrenMap.get(pid).push(o);
+      }
+    });
+
+    const flat = [];
+    const pathMap = {};
+    const descendantSetMap = {};
+
+    function visit(org, depth, ancestorNames, isLast) {
+      const pathNames = [...ancestorNames, org.name];
+      pathMap[org.id] = pathNames.join(' / ');
+      const kids = childrenMap.get(org.id) || [];
+      const node = {
+        org,
+        depth,
+        isLast,
+        pathLabel: pathMap[org.id],
+        childCount: kids.length,
+        subtreeMembers: org.member_count || 0,
+      };
+      flat.push(node);
+
+      const descIds = new Set([org.id]);
+      kids.forEach((child, idx) => {
+        const childNode = visit(child, depth + 1, pathNames, idx + 1 === kids.length);
+        node.subtreeMembers += childNode.subtreeMembers;
+        descendantSetMap[child.id].forEach((did) => descIds.add(did));
+      });
+      descendantSetMap[org.id] = descIds;
+      return node;
+    }
+
+    roots.forEach((r, idx) => visit(r, 0, [], idx + 1 === roots.length));
+    return { flat, pathMap, descendantSetMap };
+  }
+
+  function buildOrgSelectOptionsHtml(orgs, selectedId, excludeRootOfId = null) {
+    const { flat, descendantSetMap } = buildOrgTreeFlat(orgs);
+    const excluded = excludeRootOfId && descendantSetMap[excludeRootOfId] ? descendantSetMap[excludeRootOfId] : new Set();
+    return flat
+      .filter((n) => !excluded.has(n.org.id))
+      .map((n) => {
+        const indent = n.depth > 0 ? `${'\u00A0\u00A0\u00A0'.repeat(n.depth - 1)}└─ ` : '';
+        const ouHint = n.org.ldap_ou_dn ? ` [LDAP: ${n.org.ldap_ou_dn.split(',')[0]}]` : '';
+        const sel = n.org.id === selectedId ? 'selected' : '';
+        return `<option value="${esc(n.org.id)}" ${sel}>${indent}${esc(n.org.name)} (${esc(n.org.slug)})${esc(ouHint)}</option>`;
+      })
+      .join('');
+  }
+
+  /* Tab 2: Users & Organizations (Sub-tabs: 1. 用户管理 [15/page]  2. 组织与层级 [Tree + LDAP OU]) */
   async function renderUsersAndOrgs(stage) {
-    const [users, orgs, roles, ldapCfg] = await Promise.all([
-      apiFetch(`/api/v1/admin/users?q=${encodeURIComponent(state.userSearch)}`),
+    const USER_PAGE_SIZE = 15;
+    const qs = new URLSearchParams({
+      page: String(state.userPage),
+      page_size: String(USER_PAGE_SIZE),
+      q: state.userSearch,
+    });
+    if (state.userOrgFilter) qs.set('org_id', state.userOrgFilter);
+    if (state.userSourceFilter) qs.set('auth_source', state.userSourceFilter);
+
+    const [userPage, orgs, roles, ldapCfg] = await Promise.all([
+      apiFetch(`/api/v1/admin/users?${qs.toString()}`),
       apiFetch('/api/v1/admin/organizations'),
       apiFetch('/api/v1/admin/roles'),
       apiFetch('/api/v1/admin/ldap'),
     ]);
+    state.userPage = userPage.page;
+    const totalPages = Math.max(1, Math.ceil(userPage.total / userPage.page_size));
     const hasLdap = Boolean(ldapCfg && ldapCfg.url);
+    const isUsersTab = state.usersOrgsSubTab !== 'orgs';
+    const { flat: orgTreeNodes, pathMap: orgPathMap } = buildOrgTreeFlat(orgs);
+    const defaultRootContainer =
+      (ldapCfg && (ldapCfg.user_ou_dn || (ldapCfg.base_dn ? `ou=users,${ldapCfg.base_dn}` : ''))) || '';
 
-    stage.innerHTML = `
+    const subTabBarHtml = `
+      <div class="subtab-bar">
+        <button class="subtab-btn ${isUsersTab ? 'active' : ''}" data-subtab="users" type="button">
+          <span>用户管理</span>
+          <span class="subtab-count">${userPage.total}</span>
+        </button>
+        <button class="subtab-btn ${!isUsersTab ? 'active' : ''}" data-subtab="orgs" type="button">
+          <span>组织与层级</span>
+          <span class="subtab-count">${orgs.length}</span>
+        </button>
+      </div>
+    `;
+
+    const usersPanelHtml = `
       <section class="anat-panel">
-        <div class="panel-head">
-          <h2 class="panel-title">用户管理 (${users.length})</h2>
-          <div class="panel-actions">
-            <input id="inp-user-search" class="input" style="width:200px;height:31px;" placeholder="搜索用户名 / 姓名 / 邮箱" value="${esc(state.userSearch)}" />
+        <div class="panel-head" style="flex-wrap:wrap;">
+          <h2 class="panel-title">用户管理 (共 ${userPage.total} 个)</h2>
+          <div class="panel-actions" style="flex-wrap:wrap;">
+            <select id="sel-user-org" class="input" style="width:190px;height:31px;padding:3px 8px;">
+              <option value="">全部组织 (含子组织)</option>
+              ${buildOrgSelectOptionsHtml(orgs, state.userOrgFilter)}
+            </select>
+            <select id="sel-user-src" class="input" style="width:116px;height:31px;padding:3px 8px;">
+              <option value="" ${!state.userSourceFilter ? 'selected' : ''}>全部来源</option>
+              <option value="local" ${state.userSourceFilter === 'local' ? 'selected' : ''}>LOCAL 本地</option>
+              <option value="ldap" ${state.userSourceFilter === 'ldap' ? 'selected' : ''}>LDAP 目录</option>
+            </select>
+            <input id="inp-user-search" class="input" style="width:195px;height:31px;" placeholder="搜索用户名 / 姓名 / 邮箱 / DN" value="${esc(state.userSearch)}" />
             <button class="btn" id="btn-user-search" type="button">查询</button>
             ${hasLdap ? '<button class="btn" id="btn-users-sync-ldap" type="button">从 LDAP 源同步</button>' : ''}
             ${hasLdap ? '<button class="btn" id="btn-new-ldap-user" type="button">+ 新建 LDAP 账号</button>' : ''}
@@ -665,9 +767,9 @@
             <thead>
               <tr>
                 <th>用户名 / OIDC sub</th>
-                <th>姓名 &amp; 邮箱</th>
+                <th>姓名 &amp; 联系方式</th>
                 <th>来源</th>
-                <th>所属组织</th>
+                <th>所属组织 (层级)</th>
                 <th>角色 (roles)</th>
                 <th>状态</th>
                 <th>最近登录</th>
@@ -675,64 +777,113 @@
               </tr>
             </thead>
             <tbody>
-              ${users
-                .map(
-                  (u) => `<tr>
-                    <td>
-                      <div style="font-weight:650;">${esc(u.username)}</div>
-                      <div class="mono" style="font-size:11px;color:var(--ink-3);">${esc(u.id)}</div>
-                      ${u.ldap_dn ? `<div class="mono" style="font-size:11px;color:var(--ink-2);" title="${esc(u.ldap_dn)}">DN: ${esc(u.ldap_dn)}</div>` : ''}
-                    </td>
-                    <td>
-                      <div>${esc(u.display_name || '—')}</div>
-                      <div class="mono" style="font-size:11.5px;color:var(--ink-2);">${esc(u.email || '—')}${u.phone ? ` · ${esc(u.phone)}` : ''}</div>
-                    </td>
-                    <td><span class="badge ${u.auth_source === 'ldap' ? 'badge-info' : ''}">${esc(u.auth_source.toUpperCase())}</span></td>
-                    <td>${esc(u.org_name || u.org_id || '—')}</td>
-                    <td>${u.roles.map((r) => `<span class="badge ${r === 'admin' ? 'badge-ok' : ''}">${esc(r)}</span>`).join('') || '—'}</td>
-                    <td><span class="badge ${u.status === 'active' ? 'badge-ok' : 'badge-danger'}">${u.status === 'active' ? '正常' : '已停用'}</span></td>
-                    <td class="mono" style="font-size:11.5px;color:var(--ink-2);">${fmtTs(u.last_login_at)}</td>
-                    <td>
-                      <div style="display:flex;gap:5px;">
-                        <button class="btn btn-sm btn-edit-user" data-id="${esc(u.id)}" type="button">编辑</button>
-                        <button class="btn btn-sm btn-pwd-user" data-id="${esc(u.id)}" type="button">重置密码</button>
-                        ${u.id !== state.me.user.id ? `<button class="btn btn-sm btn-danger btn-del-user" data-id="${esc(u.id)}" type="button">删除</button>` : ''}
-                      </div>
-                    </td>
-                  </tr>`
-                )
-                .join('')}
+              ${
+                userPage.items.length === 0
+                  ? '<tr><td colspan="8" style="color:var(--ink-3);">未检索到符合条件的用户账号。</td></tr>'
+                  : userPage.items
+                      .map(
+                        (u) => `<tr>
+                          <td>
+                            <div style="font-weight:650;">${esc(u.username)}</div>
+                            <div class="mono" style="font-size:11px;color:var(--ink-3);">${esc(u.id)}</div>
+                            ${u.ldap_dn ? `<div class="mono" style="font-size:11px;color:var(--ink-2);" title="${esc(u.ldap_dn)}">DN: ${esc(u.ldap_dn)}</div>` : ''}
+                          </td>
+                          <td>
+                            <div>${esc(u.display_name || '—')}</div>
+                            <div class="mono" style="font-size:11.5px;color:var(--ink-2);">${esc(u.email || '—')}${u.phone ? ` · ${esc(u.phone)}` : ''}</div>
+                          </td>
+                          <td><span class="badge ${u.auth_source === 'ldap' ? 'badge-info' : ''}">${esc(u.auth_source.toUpperCase())}</span></td>
+                          <td>${esc(orgPathMap[u.org_id] || u.org_name || u.org_id || '—')}</td>
+                          <td>${u.roles.map((r) => `<span class="badge ${r === 'admin' ? 'badge-ok' : ''}">${esc(r)}</span>`).join('') || '—'}</td>
+                          <td><span class="badge ${u.status === 'active' ? 'badge-ok' : 'badge-danger'}">${u.status === 'active' ? '正常' : '已停用'}</span></td>
+                          <td class="mono" style="font-size:11.5px;color:var(--ink-2);">${fmtTs(u.last_login_at)}</td>
+                          <td>
+                            <div style="display:flex;gap:5px;">
+                              <button class="btn btn-sm btn-edit-user" data-id="${esc(u.id)}" type="button">编辑</button>
+                              <button class="btn btn-sm btn-pwd-user" data-id="${esc(u.id)}" type="button">重置密码</button>
+                              ${u.id !== state.me.user.id ? `<button class="btn btn-sm btn-danger btn-del-user" data-id="${esc(u.id)}" type="button">删除</button>` : ''}
+                            </div>
+                          </td>
+                        </tr>`
+                      )
+                      .join('')
+              }
             </tbody>
           </table>
         </div>
+        <div class="pager-bar">
+          <span style="font-size:12px;color:var(--ink-2);">第 ${userPage.page} / ${totalPages} 页 · 每页 ${userPage.page_size} 个 (共 ${userPage.total} 个)</span>
+          <div class="pager-btns">${buildCompactPagerHtml(userPage.page, totalPages)}</div>
+        </div>
       </section>
+    `;
 
+    const orgsPanelHtml = `
       <section class="anat-panel">
         <div class="panel-head">
-          <h2 class="panel-title">组织与租户 (${orgs.length})</h2>
+          <h2 class="panel-title">多级组织架构与 LDAP 子目录 (OU) 映射 (${orgs.length})</h2>
           <div class="panel-actions">
-            <button class="btn" id="btn-new-org" type="button">+ 新建组织</button>
+            ${hasLdap ? '<button class="btn" id="btn-orgs-sync-ldap" type="button">从 LDAP 同步子目录与账号</button>' : ''}
+            <button class="btn btn-primary" id="btn-new-org" type="button">+ 新建组织</button>
           </div>
+        </div>
+        <div style="font-size:12.5px;color:var(--ink-2);margin-bottom:12px;">
+          提示：可点击任意组织右侧的 <strong>「+ 子组织」</strong> 逐级创建多级部门树。启用 LDAP 后，创建子组织将自动在上游 OpenLDAP 中生成对应的 <span class="mono">ou=...,${esc(defaultRootContainer || 'ou=users,dc=...')}</span> 目录节点；在组织间调整 LDAP 账号时也会通过 <span class="mono">ModifyDN</span> 自动迁移其目录条目。
         </div>
         <div class="table-wrap">
           <table class="anat-table">
             <thead>
-              <tr><th>组织 ID</th><th>Slug</th><th>组织名称</th><th>说明</th><th>成员数</th><th>操作</th></tr>
+              <tr>
+                <th>组织层级与名称</th>
+                <th>标识 (ID / Slug)</th>
+                <th>映射 LDAP 目录节点 (organizationalUnit)</th>
+                <th>成员数</th>
+                <th>操作</th>
+              </tr>
             </thead>
             <tbody>
-              ${orgs
-                .map(
-                  (o) => `<tr>
-                    <td class="mono">${esc(o.id)}</td>
-                    <td class="mono">${esc(o.slug)}</td>
-                    <td style="font-weight:600;">${esc(o.name)}</td>
-                    <td style="color:var(--ink-2);">${esc(o.description)}</td>
-                    <td class="mono">${o.member_count}</td>
-                    <td>
-                      ${o.id !== 'org-cangling' ? `<button class="btn btn-sm btn-danger btn-del-org" data-id="${esc(o.id)}" data-name="${esc(o.name)}" type="button">删除</button>` : '<span style="color:var(--ink-3);font-size:12px;">默认组织</span>'}
+              ${orgTreeNodes
+                .map((node) => {
+                  const o = node.org;
+                  const branchPrefix =
+                    node.depth > 0
+                      ? `<span class="mono" style="color:var(--ink-3);margin-right:5px;">${node.isLast ? '└─' : '├─'}</span>`
+                      : '';
+                  let ldapCell = '<span style="color:var(--ink-3);font-size:12px;">未映射</span>';
+                  if (o.ldap_ou_dn) {
+                    ldapCell = `<span class="badge badge-info" style="text-transform:none;">${esc(o.ldap_ou_dn)}</span>`;
+                  } else if (o.id === 'org-cangling' && defaultRootContainer) {
+                    ldapCell = `<span class="mono" style="font-size:11.5px;color:var(--ink-2);">默认根容器 (${esc(defaultRootContainer)})</span>`;
+                  }
+                  const memberText =
+                    node.childCount > 0
+                      ? `${o.member_count} <span style="color:var(--ink-3);font-size:11.5px;">(含下级 ${node.subtreeMembers})</span>`
+                      : String(o.member_count);
+
+                  return `<tr>
+                    <td style="padding-left:${10 + node.depth * 22}px;">
+                      <div style="font-weight:650;">${branchPrefix}${esc(o.name)}</div>
+                      ${o.description ? `<div style="font-size:11.5px;color:var(--ink-3);padding-left:${node.depth > 0 ? '20px' : '0'};">${esc(o.description)}</div>` : ''}
                     </td>
-                  </tr>`
-                )
+                    <td>
+                      <div class="mono" style="font-size:12px;">${esc(o.id)}</div>
+                      <div class="mono" style="font-size:11px;color:var(--ink-3);">slug: ${esc(o.slug)}</div>
+                    </td>
+                    <td>${ldapCell}</td>
+                    <td class="mono">${memberText}</td>
+                    <td>
+                      <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                        <button class="btn btn-sm btn-sub-org" data-id="${esc(o.id)}" type="button">+ 子组织</button>
+                        <button class="btn btn-sm btn-edit-org" data-id="${esc(o.id)}" type="button">编辑</button>
+                        ${
+                          o.id !== 'org-cangling'
+                            ? `<button class="btn btn-sm btn-danger btn-del-org" data-id="${esc(o.id)}" type="button">删除</button>`
+                            : ''
+                        }
+                      </div>
+                    </td>
+                  </tr>`;
+                })
                 .join('')}
             </tbody>
           </table>
@@ -740,103 +891,285 @@
       </section>
     `;
 
-    document.getElementById('btn-user-search').onclick = () => {
-      state.userSearch = document.getElementById('inp-user-search').value.trim();
-      renderUsersAndOrgs(stage);
+    stage.innerHTML = subTabBarHtml + (isUsersTab ? usersPanelHtml : orgsPanelHtml);
+
+    stage.querySelectorAll('.subtab-btn').forEach((btn) => {
+      btn.onclick = () => {
+        if (state.usersOrgsSubTab === btn.dataset.subtab) return;
+        state.usersOrgsSubTab = btn.dataset.subtab;
+        renderUsersAndOrgs(stage);
+      };
+    });
+
+    const runSyncShortcut = async (b) => {
+      b.disabled = true;
+      const origText = b.textContent;
+      b.textContent = '同步中…';
+      try {
+        const res = await apiFetch('/api/v1/admin/ldap/sync', { method: 'POST', json: {} });
+        await renderUsersAndOrgs(stage);
+        showNotice('LDAP 同步完成', res.message);
+      } catch (err) {
+        b.disabled = false;
+        b.textContent = origText;
+        showNotice('LDAP 同步失败', err.message);
+      }
     };
-    document.getElementById('inp-user-search').onkeydown = (e) => {
-      if (e.key === 'Enter') document.getElementById('btn-user-search').click();
-    };
 
-    document.getElementById('btn-new-user').onclick = () =>
-      openCreateUserModal(orgs, roles, () => renderUsersAndOrgs(stage), 'local', ldapCfg);
-    const btnNewLdapUser = document.getElementById('btn-new-ldap-user');
-    if (btnNewLdapUser) {
-      btnNewLdapUser.onclick = () =>
-        openCreateUserModal(orgs, roles, () => renderUsersAndOrgs(stage), 'ldap', ldapCfg);
-    }
-    const btnUsersSyncLdap = document.getElementById('btn-users-sync-ldap');
-    if (btnUsersSyncLdap) {
-      btnUsersSyncLdap.onclick = async (e) => {
-        const b = e.currentTarget;
-        b.disabled = true;
-        const origText = b.textContent;
-        b.textContent = '同步中…';
-        try {
-          const res = await apiFetch('/api/v1/admin/ldap/sync', { method: 'POST', json: {} });
-          await renderUsersAndOrgs(stage);
-          showNotice('LDAP 同步完成', res.message);
-        } catch (err) {
-          b.disabled = false;
-          b.textContent = origText;
-          showNotice('LDAP 同步失败', err.message);
-        }
+    if (isUsersTab) {
+      const applyUserFilters = () => {
+        state.userOrgFilter = document.getElementById('sel-user-org').value;
+        state.userSourceFilter = document.getElementById('sel-user-src').value;
+        state.userSearch = document.getElementById('inp-user-search').value.trim();
+        state.userPage = 1;
+        renderUsersAndOrgs(stage);
       };
-    }
+      document.getElementById('btn-user-search').onclick = applyUserFilters;
+      document.getElementById('sel-user-org').onchange = applyUserFilters;
+      document.getElementById('sel-user-src').onchange = applyUserFilters;
+      document.getElementById('inp-user-search').onkeydown = (e) => {
+        if (e.key === 'Enter') applyUserFilters();
+      };
 
-    stage.querySelectorAll('.btn-edit-user').forEach((btn) => {
-      btn.onclick = () => {
-        const u = users.find((x) => x.id === btn.dataset.id);
-        if (u) openEditUserModal(u, orgs, roles, () => renderUsersAndOrgs(stage));
-      };
-    });
-    stage.querySelectorAll('.btn-pwd-user').forEach((btn) => {
-      btn.onclick = () => {
-        const u = users.find((x) => x.id === btn.dataset.id);
-        if (u) openResetPasswordModal(u);
-      };
-    });
-    stage.querySelectorAll('.btn-del-user').forEach((btn) => {
-      btn.onclick = () => {
-        const u = users.find((x) => x.id === btn.dataset.id);
-        if (u) openDeleteUserModal(u, () => renderUsersAndOrgs(stage));
-      };
-    });
+      document.getElementById('btn-new-user').onclick = () =>
+        openCreateUserModal(
+          orgs,
+          roles,
+          () => renderUsersAndOrgs(stage),
+          'local',
+          ldapCfg,
+          state.userOrgFilter || null
+        );
+      const btnNewLdapUser = document.getElementById('btn-new-ldap-user');
+      if (btnNewLdapUser) {
+        btnNewLdapUser.onclick = () =>
+          openCreateUserModal(
+            orgs,
+            roles,
+            () => renderUsersAndOrgs(stage),
+            'ldap',
+            ldapCfg,
+            state.userOrgFilter || null
+          );
+      }
+      const btnUsersSyncLdap = document.getElementById('btn-users-sync-ldap');
+      if (btnUsersSyncLdap) {
+        btnUsersSyncLdap.onclick = (e) => runSyncShortcut(e.currentTarget);
+      }
 
-    document.getElementById('btn-new-org').onclick = () => {
-      showDialog({
-        title: '新建组织 / 租户',
-        bodyHtml: `
-          <div class="field-grid">
-            <div class="field"><label>组织标识 Slug (英文/短横线)</label><input id="m-org-slug" class="input mono" placeholder="如 jx-remote-sensing" /></div>
-            <div class="field"><label>组织名称</label><input id="m-org-name" class="input" placeholder="如 江西遥感中心" /></div>
-            <div class="field full"><label>说明</label><input id="m-org-desc" class="input" placeholder="可选描述" /></div>
-          </div>
-        `,
-        buttons: [
-          { label: '取消', onClick: closeModal },
-          {
-            label: '创建组织',
-            primary: true,
-            onClick: async () => {
-              await apiFetch('/api/v1/admin/organizations', {
-                method: 'POST',
-                json: {
-                  slug: document.getElementById('m-org-slug').value,
-                  name: document.getElementById('m-org-name').value,
-                  description: document.getElementById('m-org-desc').value,
-                },
-              });
-              closeModal();
-              renderUsersAndOrgs(stage);
-            },
-          },
-        ],
+      stage.querySelectorAll('.btn-edit-user').forEach((btn) => {
+        btn.onclick = () => {
+          const u = userPage.items.find((x) => x.id === btn.dataset.id);
+          if (u) openEditUserModal(u, orgs, roles, () => renderUsersAndOrgs(stage));
+        };
       });
-    };
+      stage.querySelectorAll('.btn-pwd-user').forEach((btn) => {
+        btn.onclick = () => {
+          const u = userPage.items.find((x) => x.id === btn.dataset.id);
+          if (u) openResetPasswordModal(u);
+        };
+      });
+      stage.querySelectorAll('.btn-del-user').forEach((btn) => {
+        btn.onclick = () => {
+          const u = userPage.items.find((x) => x.id === btn.dataset.id);
+          if (u) openDeleteUserModal(u, () => renderUsersAndOrgs(stage));
+        };
+      });
+      stage.querySelectorAll('.page-btn[data-page]').forEach((btn) => {
+        btn.onclick = () => {
+          state.userPage = Number(btn.dataset.page);
+          renderUsersAndOrgs(stage);
+        };
+      });
+    } else {
+      const btnOrgsSyncLdap = document.getElementById('btn-orgs-sync-ldap');
+      if (btnOrgsSyncLdap) {
+        btnOrgsSyncLdap.onclick = (e) => runSyncShortcut(e.currentTarget);
+      }
 
-    stage.querySelectorAll('.btn-del-org').forEach((btn) => {
-      btn.onclick = () =>
-        confirmAction('删除组织', `确认删除组织 "${btn.dataset.name}" 吗？`, async () => {
-          await apiFetch(`/api/v1/admin/organizations/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
-          await renderUsersAndOrgs(stage);
-        });
+      document.getElementById('btn-new-org').onclick = () =>
+        openOrgModal(null, orgs, ldapCfg, 'org-cangling', () => renderUsersAndOrgs(stage));
+
+      stage.querySelectorAll('.btn-sub-org').forEach((btn) => {
+        btn.onclick = () =>
+          openOrgModal(null, orgs, ldapCfg, btn.dataset.id, () => renderUsersAndOrgs(stage));
+      });
+
+      stage.querySelectorAll('.btn-edit-org').forEach((btn) => {
+        btn.onclick = () => {
+          const target = orgs.find((x) => x.id === btn.dataset.id);
+          if (target) openOrgModal(target, orgs, ldapCfg, null, () => renderUsersAndOrgs(stage));
+        };
+      });
+
+      stage.querySelectorAll('.btn-del-org').forEach((btn) => {
+        btn.onclick = () => {
+          const target = orgs.find((x) => x.id === btn.dataset.id);
+          if (target) openDeleteOrgModal(target, orgTreeNodes, () => renderUsersAndOrgs(stage));
+        };
+      });
+    }
+  }
+
+  function openOrgModal(existing, orgs, ldapCfg, defaultParentId, onSaved) {
+    const isEdit = Boolean(existing);
+    const hasLdap = Boolean(ldapCfg && ldapCfg.url);
+    const isRootBuiltin = isEdit && existing.id === 'org-cangling';
+    const curParentId = isEdit ? existing.parent_id || '' : defaultParentId || '';
+
+    showDialog({
+      title: isEdit ? `编辑组织 · ${existing.name}` : defaultParentId ? '新建子组织' : '新建组织',
+      bodyHtml: `
+        <div class="field-grid">
+          <div class="field full">
+            <label>上级父组织</label>
+            <select id="m-org-parent" class="input" ${isRootBuiltin ? 'disabled' : ''}>
+              <option value="" ${!curParentId ? 'selected' : ''}>(无上级 · 顶层组织)</option>
+              ${buildOrgSelectOptionsHtml(orgs, curParentId, isEdit ? existing.id : null)}
+            </select>
+          </div>
+          <div class="field">
+            <label>组织标识 Slug ${isEdit ? '(只读)' : '(英文/数字/短横线)'}</label>
+            <input id="m-org-slug" class="input mono" value="${esc(isEdit ? existing.slug : '')}" ${isEdit ? 'disabled' : ''} placeholder="如 hq 或 jinan-rs" />
+          </div>
+          <div class="field">
+            <label>组织名称</label>
+            <input id="m-org-name" class="input" value="${esc(isEdit ? existing.name : '')}" placeholder="如 总部研发中心 / 济南遥感分部" />
+          </div>
+          <div class="field full">
+            <label>说明 (可选)</label>
+            <input id="m-org-desc" class="input" value="${esc(isEdit ? existing.description : '')}" placeholder="部门职能或备注" />
+          </div>
+          ${
+            !isRootBuiltin
+              ? `<div class="field full">
+                   <label>映射 LDAP 子目录 OU DN (留空则在同步开启时按父组织自动生成 ou=&lt;slug&gt;,...)</label>
+                   <input id="m-org-ou" class="input mono" value="${esc(isEdit ? existing.ldap_ou_dn || '' : '')}" placeholder="留空自动推导，如 ou=hq,ou=users,${esc((ldapCfg && ldapCfg.base_dn) || 'dc=cangling,dc=cn')}" />
+                 </div>
+                 ${
+                   hasLdap
+                     ? `<div class="field full">
+                          <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
+                            <input type="checkbox" id="m-org-sync-ldap" checked />
+                            <span>自动在上游 LDAP 服务器中创建/同步对应的 organizationalUnit (OU) 目录节点</span>
+                          </label>
+                        </div>`
+                     : ''
+                 }`
+              : ''
+          }
+        </div>
+      `,
+      buttons: [
+        { label: '取消', onClick: closeModal },
+        {
+          label: isEdit ? '保存更改' : '创建组织',
+          primary: true,
+          onClick: async (btn) => {
+            btn.disabled = true;
+            try {
+              const parent_id = document.getElementById('m-org-parent').value || null;
+              const name = document.getElementById('m-org-name').value;
+              const description = document.getElementById('m-org-desc').value;
+              const ouInput = document.getElementById('m-org-ou');
+              const syncInput = document.getElementById('m-org-sync-ldap');
+              const ldap_ou_dn = ouInput ? ouInput.value.trim() || null : null;
+              const sync_ldap_ou = syncInput ? syncInput.checked : false;
+
+              if (isEdit) {
+                await apiFetch(`/api/v1/admin/organizations/${encodeURIComponent(existing.id)}`, {
+                  method: 'PUT',
+                  json: { name, description, parent_id, ldap_ou_dn, sync_ldap_ou },
+                });
+              } else {
+                await apiFetch('/api/v1/admin/organizations', {
+                  method: 'POST',
+                  json: {
+                    slug: document.getElementById('m-org-slug').value,
+                    name,
+                    description,
+                    parent_id,
+                    ldap_ou_dn,
+                    sync_ldap_ou,
+                  },
+                });
+              }
+              closeModal();
+              onSaved();
+            } catch (err) {
+              btn.disabled = false;
+              showNotice(isEdit ? '保存失败' : '创建失败', err.message);
+            }
+          },
+        },
+      ],
     });
   }
 
-  function openCreateUserModal(orgs, roles, onSaved, defaultSource = 'local', ldapCfg = null) {
+  function openDeleteOrgModal(org, orgTreeNodes, onDeleted) {
+    const node = orgTreeNodes.find((n) => n.org.id === org.id);
+    if (node && node.childCount > 0) {
+      showNotice(
+        '无法直接删除父组织',
+        `组织 "${org.name}" 下仍包含 ${node.childCount} 个子组织，请先删除或迁移其下级子组织。`
+      );
+      return;
+    }
+    const hasOu = Boolean(org.ldap_ou_dn);
+    showDialog({
+      title: `删除组织 · ${org.name}`,
+      bodyHtml: `
+        <div style="font-size:13.5px;line-height:1.6;margin-bottom:${hasOu ? '12px' : '0'};">
+          确认删除组织 <strong>${esc(org.name)}</strong> (<span class="mono">${esc(org.id)}</span>) 吗？原归属该组织的用户将被置为无组织状态。
+        </div>
+        ${
+          hasOu
+            ? `<label style="display:flex;align-items:center;gap:7px;cursor:pointer;font-size:13px;color:var(--danger);">
+                 <input type="checkbox" id="m-del-remote-ou" />
+                 <span>同时删除上游 LDAP 目录中的空组织节点 (${esc(org.ldap_ou_dn)})</span>
+               </label>`
+            : ''
+        }
+      `,
+      buttons: [
+        { label: '取消', onClick: closeModal },
+        {
+          label: '确认删除',
+          danger: true,
+          onClick: async (btn) => {
+            btn.disabled = true;
+            try {
+              const delOuEl = document.getElementById('m-del-remote-ou');
+              const delOu = Boolean(delOuEl && delOuEl.checked);
+              await apiFetch(
+                `/api/v1/admin/organizations/${encodeURIComponent(org.id)}?delete_remote_ldap_ou=${delOu}`,
+                { method: 'DELETE' }
+              );
+              closeModal();
+              onDeleted();
+            } catch (err) {
+              btn.disabled = false;
+              showNotice('删除失败', err.message);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function openCreateUserModal(
+    orgs,
+    roles,
+    onSaved,
+    defaultSource = 'local',
+    ldapCfg = null,
+    preferredOrgId = null
+  ) {
     const isLdapDefault = defaultSource === 'ldap';
-    const defOrg = (isLdapDefault && ldapCfg && ldapCfg.default_org_id) || 'org-cangling';
+    const defOrg =
+      preferredOrgId ||
+      (isLdapDefault && ldapCfg && ldapCfg.default_org_id) ||
+      'org-cangling';
     const defRole = (isLdapDefault && ldapCfg && ldapCfg.default_role) || 'viewer';
 
     showDialog({
@@ -847,7 +1180,7 @@
             <label>账号存储源</label>
             <select id="m-u-source" class="input">
               <option value="local" ${!isLdapDefault ? 'selected' : ''}>本地 SQLite 账号 (Argon2id 密码哈希落库)</option>
-              <option value="ldap" ${isLdapDefault ? 'selected' : ''}>LDAP 企业目录账号 (实时写入上游 LDAP 目录并建立统一身份映射)</option>
+              <option value="ldap" ${isLdapDefault ? 'selected' : ''}>LDAP 企业目录账号 (自动按所属组织落入对应 LDAP 子 OU)</option>
             </select>
           </div>
           <div class="field"><label>登录用户名 (uid / cn)</label><input id="m-u-name" class="input mono" placeholder="如 zhangsan" /></div>
@@ -856,10 +1189,10 @@
           <div class="field"><label>电子邮箱 (mail)</label><input id="m-u-mail" class="input" placeholder="zhangsan@cangling.cn" /></div>
           <div class="field"><label>联系电话 (telephoneNumber，可选)</label><input id="m-u-phone" class="input mono" placeholder="如 13800000000" /></div>
           <div class="field">
-            <label>所属组织</label>
+            <label>所属组织 (关联 LDAP 子 OU)</label>
             <select id="m-u-org" class="input">
               <option value="">(无组织)</option>
-              ${orgs.map((o) => `<option value="${esc(o.id)}" ${o.id === defOrg ? 'selected' : ''}>${esc(o.name)} (${esc(o.slug)})</option>`).join('')}
+              ${buildOrgSelectOptionsHtml(orgs, defOrg)}
             </select>
           </div>
           <div class="field full">
@@ -923,10 +1256,10 @@
           <div class="field"><label>电子邮箱${isLdap ? ' (mail)' : ''}</label><input id="m-eu-mail" class="input" value="${esc(u.email || '')}" /></div>
           <div class="field"><label>联系电话${isLdap ? ' (telephoneNumber)' : ''}</label><input id="m-eu-phone" class="input mono" value="${esc(u.phone || '')}" /></div>
           <div class="field">
-            <label>所属组织</label>
+            <label>所属组织${isLdap ? ' (切换组织将自动迁移 LDAP 子 OU)' : ''}</label>
             <select id="m-eu-org" class="input">
               <option value="">(无组织)</option>
-              ${orgs.map((o) => `<option value="${esc(o.id)}" ${u.org_id === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}
+              ${buildOrgSelectOptionsHtml(orgs, u.org_id || '')}
             </select>
           </div>
           <div class="field">
@@ -947,7 +1280,7 @@
               ? `<div class="field full">
                    <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
                      <input type="checkbox" id="m-eu-sync-ldap" checked />
-                     <span>同步将姓名、邮箱与电话写回上游 LDAP 目录服务器</span>
+                     <span>同步将资料及所属组织子目录 (OU) 变更写回上游 LDAP 目录服务器</span>
                    </label>
                  </div>`
               : ''
@@ -1582,6 +1915,7 @@
     state.ldapUserPage = ldapPage.page;
     const totalPages = Math.max(1, Math.ceil(ldapPage.total / ldapPage.page_size));
     const isConfigTab = state.ldapSubTab !== 'users';
+    const { pathMap: ldapOrgPathMap } = buildOrgTreeFlat(orgs);
 
     const bannerCls = state.ldapBannerMsg
       ? `alert-box ${state.ldapBannerErr ? 'alert-error' : 'alert-ok'}`
@@ -1655,9 +1989,9 @@
             </select>
           </div>
           <div class="field">
-            <label>默认归属组织</label>
+            <label>默认归属根组织</label>
             <select id="ldap-org" class="input">
-              ${orgs.map((o) => `<option value="${esc(o.id)}" ${cfg.default_org_id === o.id ? 'selected' : ''}>${esc(o.name)} (${esc(o.id)})</option>`).join('')}
+              ${buildOrgSelectOptionsHtml(orgs, cfg.default_org_id)}
             </select>
           </div>
           <div class="field">
@@ -1723,7 +2057,7 @@
                             <div>${esc(u.display_name || '—')}</div>
                             <div class="mono" style="font-size:11.5px;color:var(--ink-2);">${esc(u.email || '—')}${u.phone ? ` · ${esc(u.phone)}` : ''}</div>
                           </td>
-                          <td>${esc(u.org_name || u.org_id || '—')}</td>
+                          <td>${esc(ldapOrgPathMap[u.org_id] || u.org_name || u.org_id || '—')}</td>
                           <td>${u.roles.map((r) => `<span class="badge ${r === 'admin' ? 'badge-ok' : ''}">${esc(r)}</span>`).join('') || '—'}</td>
                           <td><span class="badge ${u.status === 'active' ? 'badge-ok' : 'badge-danger'}">${u.status === 'active' ? '正常' : '已停用'}</span></td>
                           <td class="mono" style="font-size:11.5px;color:var(--ink-2);">${fmtTs(u.last_login_at)}</td>

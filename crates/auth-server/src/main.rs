@@ -186,7 +186,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/admin/organizations/{id}",
-            delete(api::admin_delete_org_handler),
+            put(api::admin_update_org_handler).delete(api::admin_delete_org_handler),
         )
         .route(
             "/api/v1/admin/roles",

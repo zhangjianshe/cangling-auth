@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 const MIGRATION_0001_NAME: &str = "0001_init_cangling_auth.sql";
 const MIGRATION_0001_SQL: &str = include_str!("../../../migrations/0001_init_cangling_auth.sql");
+const MIGRATION_0002_NAME: &str = "0002_hierarchical_orgs_ldap_ou.sql";
+const MIGRATION_0002_SQL: &str =
+    include_str!("../../../migrations/0002_hierarchical_orgs_ldap_ou.sql");
 
 pub const SETTING_DCR_POLICY: &str = "dcr_policy_config";
 pub const SETTING_LDAP_CONFIG: &str = "ldap_auth_config";
@@ -96,33 +99,39 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), AuthError> {
     .await
     .map_err(|e| AuthError::Internal(format!("Create ca_schema_migrations failed: {e}")))?;
 
-    let checksum = sha256_hex(MIGRATION_0001_SQL);
-    let existing: Option<String> =
-        sqlx::query_scalar("SELECT checksum FROM ca_schema_migrations WHERE version = ?")
-            .bind(MIGRATION_0001_NAME)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| AuthError::Internal(format!("Query ca_schema_migrations failed: {e}")))?;
+    let migrations = [
+        (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
+        (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
+    ];
 
-    if existing.is_none() {
-        sqlx::raw_sql(MIGRATION_0001_SQL)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                AuthError::Internal(format!("Apply migration {MIGRATION_0001_NAME} failed: {e}"))
+    for (mig_name, mig_sql) in migrations {
+        let checksum = sha256_hex(mig_sql);
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT checksum FROM ca_schema_migrations WHERE version = ?")
+                .bind(mig_name)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    AuthError::Internal(format!("Query ca_schema_migrations failed: {e}"))
+                })?;
+
+        if existing.is_none() {
+            sqlx::raw_sql(mig_sql).execute(pool).await.map_err(|e| {
+                AuthError::Internal(format!("Apply migration {mig_name} failed: {e}"))
             })?;
 
-        let now = Utc::now().to_rfc3339();
-        sqlx::query(
-            "INSERT INTO ca_schema_migrations (version, checksum, applied_at) VALUES (?, ?, ?)",
-        )
-        .bind(MIGRATION_0001_NAME)
-        .bind(checksum)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(|e| AuthError::Internal(format!("Record migration failed: {e}")))?;
-        info!("Applied SQLite migration {}", MIGRATION_0001_NAME);
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "INSERT INTO ca_schema_migrations (version, checksum, applied_at) VALUES (?, ?, ?)",
+            )
+            .bind(mig_name)
+            .bind(checksum)
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|e| AuthError::Internal(format!("Record migration failed: {e}")))?;
+            info!("Applied SQLite migration {}", mig_name);
+        }
     }
 
     Ok(())

@@ -300,6 +300,10 @@ pub struct OrganizationView {
     pub slug: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub ldap_ou_dn: Option<String>,
     pub member_count: i64,
     pub created_at: String,
 }

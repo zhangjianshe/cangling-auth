@@ -264,6 +264,22 @@ pub struct LdapAuthenticatedUser {
 }
 
 #[derive(Debug, Clone)]
+pub struct LdapOrganizationalUnit {
+    pub dn: String,
+    pub ou: String,
+    pub description: Option<String>,
+    pub parent_dn: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LdapDirectorySnapshot {
+    pub users_root_dn: String,
+    pub ous: Vec<LdapOrganizationalUnit>,
+    pub users: Vec<LdapAuthenticatedUser>,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 struct LdapEndpoint {
     use_tls: bool,
     host: String,
@@ -766,11 +782,67 @@ impl LdapClient {
             let (code, diag) = parse_ldap_result(&op_bytes)?;
             return match code {
                 0 | 32 => Ok(()),
+                66 => Err(AuthError::Conflict(format!(
+                    "上游 LDAP 目录节点非空（仍包含人员或下级子目录），请先迁移或清理下级条目: {dn} ({diag})"
+                ))),
                 50 => Err(AuthError::AccessDenied(format!(
                     "LDAP 管理绑定账号无删除权限 (code=50): {diag}"
                 ))),
                 _ => Err(AuthError::Internal(format!(
                     "LDAP 删除条目失败 (code={code}): {diag}"
+                ))),
+            };
+        }
+    }
+
+    /// RFC 4511 Section 4.9 `ModifyDNRequest` (`0x6c` -> `0x6d`) to move an entry to a new parent OU (`newSuperior [0]`).
+    async fn modify_dn_superior(
+        &mut self,
+        dn: &str,
+        new_superior_dn: &str,
+    ) -> Result<String, AuthError> {
+        let Some((rdn, cur_parent)) = split_ldap_dn_parent(dn) else {
+            return Err(AuthError::InvalidRequest(format!(
+                "无效的 LDAP 条目 DN: {dn}"
+            )));
+        };
+        let target_sup = new_superior_dn.trim();
+        if cur_parent.eq_ignore_ascii_case(target_sup) {
+            return Ok(dn.to_string());
+        }
+
+        let msg_id = self.alloc_msg_id();
+        let mut req = encode_ber_octet_str(dn.as_bytes());
+        req.extend_from_slice(&encode_ber_octet_str(rdn.as_bytes()));
+        req.extend_from_slice(&encode_ber_bool(true)); // deleteoldrdn = TRUE
+        req.extend_from_slice(&encode_ber_tlv(0x80, target_sup.as_bytes())); // newSuperior [0] LDAPDN
+        let moddn_op = encode_ber_tlv(0x6c, &req);
+        self.send_op(msg_id, moddn_op).await?;
+
+        loop {
+            let (rid, op_tag, op_bytes) = self.recv_message().await?;
+            if rid != msg_id {
+                continue;
+            }
+            if op_tag != 0x6d {
+                return Err(AuthError::Internal(format!(
+                    "预期 LDAP ModifyDNResponse (0x6d)，实际收到 0x{op_tag:02x}"
+                )));
+            }
+            let (code, diag) = parse_ldap_result(&op_bytes)?;
+            return match code {
+                0 => Ok(format!("{rdn},{target_sup}")),
+                68 => Err(AuthError::Conflict(format!(
+                    "目标 LDAP 组织目录 ({target_sup}) 下已存在同名条目 {rdn}"
+                ))),
+                32 => Err(AuthError::InvalidRequest(format!(
+                    "目标 LDAP 父级目录不存在: {target_sup} ({diag})"
+                ))),
+                50 => Err(AuthError::AccessDenied(format!(
+                    "LDAP 管理绑定账号无移动条目权限 (code=50): {diag}"
+                ))),
+                _ => Err(AuthError::Internal(format!(
+                    "LDAP 移动条目组织目录失败 (code={code}): {diag}"
                 ))),
             };
         }
@@ -1031,7 +1103,7 @@ const LDAP_USER_ATTRS: &[&str] = &[
 ];
 
 fn extract_rdn_value(dn: &str) -> Option<&str> {
-    let first_comp = dn.split(',').next()?.trim();
+    let (first_comp, _) = split_ldap_dn_parent(dn).unwrap_or((dn.trim(), ""));
     let (_attr, val) = first_comp.split_once('=')?;
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -1039,6 +1111,186 @@ fn extract_rdn_value(dn: &str) -> Option<&str> {
     } else {
         Some(trimmed)
     }
+}
+
+/// Split an RFC 4514 DN into `(rdn, parent_dn)`, respecting `\,` escapes.
+pub fn split_ldap_dn_parent(dn: &str) -> Option<(&str, &str)> {
+    let trimmed = dn.trim();
+    let bytes = trimmed.as_bytes();
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b',' {
+            let rdn = trimmed[..idx].trim();
+            let parent = trimmed[idx + 1..].trim();
+            if rdn.is_empty() || parent.is_empty() {
+                return None;
+            }
+            return Some((rdn, parent));
+        }
+    }
+    None
+}
+
+pub fn dn_component_depth(dn: &str) -> usize {
+    let mut count = 0_usize;
+    let mut cur = dn.trim();
+    while !cur.is_empty() {
+        count += 1;
+        if let Some((_, parent)) = split_ldap_dn_parent(cur) {
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+fn unescape_ldap_dn_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+async fn resolve_users_root_dn_with_client(
+    client: &mut LdapClient,
+    cfg: &LdapAuthConfig,
+) -> String {
+    if !cfg.user_ou_dn.trim().is_empty() {
+        return cfg.user_ou_dn.trim().to_string();
+    }
+    let base_dn = cfg.base_dn.trim();
+    let ou_users = format!("ou=users,{base_dn}");
+    let ou_people = format!("ou=people,{base_dn}");
+    if client.entry_exists(&ou_users).await.unwrap_or(false) {
+        ou_users
+    } else if client.entry_exists(&ou_people).await.unwrap_or(false) {
+        ou_people
+    } else {
+        base_dn.to_string()
+    }
+}
+
+/// Probe the effective root users container DN (e.g. `ou=users,dc=cangling,dc=cn`).
+pub async fn probe_ldap_users_root_dn(cfg: &LdapAuthConfig) -> Result<String, AuthError> {
+    let mut client = connect_bound_ldap(cfg, false).await?;
+    let root = resolve_users_root_dn_with_client(&mut client, cfg).await;
+    client.unbind().await;
+    Ok(root)
+}
+
+async fn ensure_ou_chain_with_client(
+    client: &mut LdapClient,
+    base_dn: &str,
+    target_ou_dn: &str,
+    leaf_description: Option<&str>,
+) -> Result<(), AuthError> {
+    let target_trimmed = target_ou_dn.trim();
+    let base_trimmed = base_dn.trim();
+    if target_trimmed.is_empty() || target_trimmed.eq_ignore_ascii_case(base_trimmed) {
+        return Ok(());
+    }
+
+    // Collect OU chain from target up to base_dn, then reverse (shallowest -> deepest)
+    let mut chain: Vec<String> = Vec::new();
+    let mut cursor = target_trimmed;
+    while !cursor.is_empty() && !cursor.eq_ignore_ascii_case(base_trimmed) {
+        chain.push(cursor.to_string());
+        if let Some((_, parent)) = split_ldap_dn_parent(cursor) {
+            cursor = parent;
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+
+    for (idx, anc_dn) in chain.iter().enumerate() {
+        let is_leaf = idx + 1 == chain.len();
+        let Some((rdn, _)) = split_ldap_dn_parent(anc_dn) else {
+            continue;
+        };
+        let Some((rdn_attr, rdn_raw_val)) = rdn.split_once('=') else {
+            continue;
+        };
+        if !rdn_attr.trim().eq_ignore_ascii_case("ou") {
+            continue;
+        }
+        let ou_val = unescape_ldap_dn_value(rdn_raw_val.trim());
+        if client.entry_exists(anc_dn).await.unwrap_or(false) {
+            if is_leaf && let Some(desc) = leaf_description.map(str::trim).filter(|s| !s.is_empty())
+            {
+                let desc_vals = [desc];
+                let changes = [(2, "description", &desc_vals[..])];
+                let _ = client.modify_entry(anc_dn, &changes).await;
+            }
+            continue;
+        }
+
+        let obj_classes = ["top", "organizationalUnit"];
+        let ou_vals = [ou_val.as_str()];
+        let desc_vals;
+        let mut attrs: Vec<(&str, &[&str])> = vec![("objectClass", &obj_classes), ("ou", &ou_vals)];
+        if is_leaf && let Some(desc) = leaf_description.map(str::trim).filter(|s| !s.is_empty()) {
+            desc_vals = [desc];
+            attrs.push(("description", &desc_vals));
+        }
+        match client.add_entry(anc_dn, &attrs).await {
+            Ok(()) | Err(AuthError::Conflict(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Ensure an `organizationalUnit` (and any intermediate parent OUs under `base_dn`) exists in OpenLDAP.
+pub async fn ensure_ldap_organizational_unit(
+    cfg: &LdapAuthConfig,
+    ou_dn: &str,
+    description: Option<&str>,
+) -> Result<String, AuthError> {
+    let clean_dn = ou_dn.trim();
+    if clean_dn.is_empty() {
+        return Err(AuthError::InvalidRequest(
+            "LDAP 子组织 OU DN 不能为空".into(),
+        ));
+    }
+    let mut client = connect_bound_ldap(cfg, true).await?;
+    let res =
+        ensure_ou_chain_with_client(&mut client, cfg.base_dn.trim(), clean_dn, description).await;
+    client.unbind().await;
+    res?;
+    Ok(clean_dn.to_string())
+}
+
+/// Delete an empty `organizationalUnit` from OpenLDAP.
+pub async fn delete_ldap_organizational_unit(
+    cfg: &LdapAuthConfig,
+    ou_dn: &str,
+) -> Result<(), AuthError> {
+    let clean_dn = ou_dn.trim();
+    if clean_dn.is_empty() {
+        return Ok(());
+    }
+    let mut client = connect_bound_ldap(cfg, true).await?;
+    let res = client.delete_entry(clean_dn).await;
+    client.unbind().await;
+    res
 }
 
 fn entry_to_ldap_user(
@@ -1156,27 +1408,67 @@ async fn resolve_ldap_user_dn(
     )))
 }
 
-/// Pull all person entries matching the configured LDAP directory filter for bulk synchronization.
-pub async fn fetch_all_ldap_users(
+/// Pull a complete snapshot of organizational units (`organizationalUnit`) and person entries for hierarchical synchronization.
+pub async fn fetch_ldap_directory_snapshot(
     cfg: &LdapAuthConfig,
-) -> Result<(Vec<LdapAuthenticatedUser>, Vec<String>), AuthError> {
+) -> Result<LdapDirectorySnapshot, AuthError> {
     let mut client = connect_bound_ldap(cfg, false).await?;
     let base_dn = cfg.base_dn.trim();
+    let users_root_dn = resolve_users_root_dn_with_client(&mut client, cfg).await;
+
+    // 1. Fetch all organizationalUnit entries under base_dn
+    let ou_filter = compile_ldap_filter("(objectClass=organizationalUnit)")?;
+    let ou_entries = client
+        .search_with_limits(base_dn, 2, 2000, 15, &ou_filter, &["ou", "description"])
+        .await
+        .unwrap_or_default();
+
+    // 2. Fetch all matching person entries under base_dn
     let pat = if cfg.search_pattern.trim().is_empty() {
         DEFAULT_SEARCH_PATTERN
     } else {
         cfg.search_pattern.trim()
     };
     let wildcard_filter = pat.replace("{0}", "*");
-    let filter_ber = match compile_ldap_filter(&wildcard_filter) {
+    let user_filter = match compile_ldap_filter(&wildcard_filter) {
         Ok(b) => b,
         Err(_) => compile_ldap_filter("(objectClass=inetOrgPerson)")?,
     };
 
     let entries = client
-        .search_with_limits(base_dn, 2, 5000, 20, &filter_ber, LDAP_USER_ATTRS)
+        .search_with_limits(base_dn, 2, 5000, 20, &user_filter, LDAP_USER_ATTRS)
         .await?;
     client.unbind().await;
+
+    let mut ous = Vec::new();
+    for entry in &ou_entries {
+        let dn = entry.dn.trim();
+        if dn.is_empty() {
+            continue;
+        }
+        let Some((rdn, parent_dn)) = split_ldap_dn_parent(dn) else {
+            continue;
+        };
+        let ou_name = entry
+            .first_attr("ou")
+            .map(str::to_string)
+            .or_else(|| {
+                rdn.split_once('=')
+                    .map(|(_, v)| unescape_ldap_dn_value(v.trim()))
+            })
+            .unwrap_or_default();
+        if ou_name.is_empty() {
+            continue;
+        }
+        ous.push(LdapOrganizationalUnit {
+            dn: dn.to_string(),
+            ou: ou_name,
+            description: entry.first_attr("description").map(str::to_string),
+            parent_dn: parent_dn.to_string(),
+        });
+    }
+    // Sort shallowest -> deepest so parent OUs are always synced before child OUs
+    ous.sort_by_key(|o| dn_component_depth(&o.dn));
 
     let mut users = Vec::with_capacity(entries.len());
     let mut skipped = Vec::new();
@@ -1189,10 +1481,24 @@ pub async fn fetch_all_ldap_users(
             Err(e) => skipped.push(format!("{} ({e})", entry.dn)),
         }
     }
-    Ok((users, skipped))
+
+    Ok(LdapDirectorySnapshot {
+        users_root_dn,
+        ous,
+        users,
+        skipped,
+    })
 }
 
-/// Create a brand-new `inetOrgPerson` entry in the upstream LDAP directory.
+/// Pull all person entries matching the configured LDAP directory filter for bulk synchronization.
+pub async fn fetch_all_ldap_users(
+    cfg: &LdapAuthConfig,
+) -> Result<(Vec<LdapAuthenticatedUser>, Vec<String>), AuthError> {
+    let snap = fetch_ldap_directory_snapshot(cfg).await?;
+    Ok((snap.users, snap.skipped))
+}
+
+/// Create a brand-new `inetOrgPerson` entry in the upstream LDAP directory (optionally inside a specific sub-OU).
 pub async fn create_ldap_directory_user(
     cfg: &LdapAuthConfig,
     username: &str,
@@ -1200,6 +1506,7 @@ pub async fn create_ldap_directory_user(
     display_name: Option<&str>,
     email: Option<&str>,
     phone: Option<&str>,
+    target_ou_dn: Option<&str>,
 ) -> Result<LdapAuthenticatedUser, AuthError> {
     let clean_username = sanitize_ldap_username(username)?;
     if password.len() < 8 {
@@ -1225,19 +1532,15 @@ pub async fn create_ldap_directory_user(
         )));
     }
 
-    // Resolve parent OU DN
-    let parent_dn = if !cfg.user_ou_dn.trim().is_empty() {
-        cfg.user_ou_dn.trim().to_string()
-    } else {
-        let ou_users = format!("ou=users,{base_dn}");
-        let ou_people = format!("ou=people,{base_dn}");
-        if client.entry_exists(&ou_users).await.unwrap_or(false) {
-            ou_users
-        } else if client.entry_exists(&ou_people).await.unwrap_or(false) {
-            ou_people
-        } else {
-            base_dn.to_string()
+    let users_root_dn = resolve_users_root_dn_with_client(&mut client, cfg).await;
+    let parent_dn = if let Some(custom_ou) = target_ou_dn.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = ensure_ou_chain_with_client(&mut client, base_dn, custom_ou, None).await {
+            client.unbind().await;
+            return Err(e);
         }
+        custom_ou.to_string()
+    } else {
+        users_root_dn.clone()
     };
 
     // Resolve RDN attribute (`cn` vs `uid`), auto-detecting existing directory convention
@@ -1248,10 +1551,16 @@ pub async fn create_ldap_directory_user(
         cfg.user_rdn_attr.trim().to_ascii_lowercase()
     } else {
         let sample_filter = compile_ldap_filter("(objectClass=inetOrgPerson)")?;
-        let sample = client
+        let mut sample = client
             .search(&parent_dn, 1, 1, &sample_filter, &["1.1"])
             .await
             .unwrap_or_default();
+        if sample.is_empty() && !parent_dn.eq_ignore_ascii_case(&users_root_dn) {
+            sample = client
+                .search(&users_root_dn, 2, 1, &sample_filter, &["1.1"])
+                .await
+                .unwrap_or_default();
+        }
         if let Some(first) = sample.first() {
             let prefix = first
                 .dn
@@ -1321,7 +1630,8 @@ pub async fn create_ldap_directory_user(
     })
 }
 
-/// Modify profile attributes (`displayName`, `sn`, `mail`, `telephoneNumber`) on an existing LDAP user entry.
+/// Modify profile attributes (`displayName`, `sn`, `mail`, `telephoneNumber`) and optionally move the entry
+/// to a new `organizationalUnit` (`target_ou_dn`) via RFC 4511 `ModifyDNRequest`.
 pub async fn update_ldap_directory_user(
     cfg: &LdapAuthConfig,
     known_dn: Option<&str>,
@@ -1329,15 +1639,43 @@ pub async fn update_ldap_directory_user(
     display_name: &str,
     email: Option<&str>,
     phone: Option<&str>,
+    target_ou_dn: Option<&str>,
 ) -> Result<String, AuthError> {
     let mut client = connect_bound_ldap(cfg, true).await?;
-    let target_dn = match resolve_ldap_user_dn(&mut client, cfg, known_dn, username).await {
+    let mut target_dn = match resolve_ldap_user_dn(&mut client, cfg, known_dn, username).await {
         Ok(dn) => dn,
         Err(e) => {
             client.unbind().await;
             return Err(e);
         }
     };
+
+    if let Some(desired_parent_raw) = target_ou_dn.map(str::trim) {
+        let desired_parent = if desired_parent_raw.is_empty() {
+            resolve_users_root_dn_with_client(&mut client, cfg).await
+        } else {
+            desired_parent_raw.to_string()
+        };
+        let needs_move = split_ldap_dn_parent(&target_dn)
+            .map(|(_, cur_p)| !cur_p.eq_ignore_ascii_case(&desired_parent))
+            .unwrap_or(false);
+        if needs_move {
+            if let Err(e) =
+                ensure_ou_chain_with_client(&mut client, cfg.base_dn.trim(), &desired_parent, None)
+                    .await
+            {
+                client.unbind().await;
+                return Err(e);
+            }
+            match client.modify_dn_superior(&target_dn, &desired_parent).await {
+                Ok(new_dn) => target_dn = new_dn,
+                Err(e) => {
+                    client.unbind().await;
+                    return Err(e);
+                }
+            }
+        }
+    }
 
     let disp = {
         let trimmed = display_name.trim();
@@ -1965,13 +2303,20 @@ mod tests {
                                         let _ = sock.write_all(&done).await;
                                     }
                                 } else {
-                                    // For duplicate probe filter containing exact equality `0xa3` on non-existent uid
                                     let raw_str = String::from_utf8_lossy(op_body);
+                                    let searching_ous = raw_str.contains("organizationalUnit");
                                     for (dn, attrs) in &snapshot {
-                                        if dn.starts_with("ou=") {
+                                        let is_ou = dn.starts_with("ou=");
+                                        if searching_ous && !is_ou {
                                             continue;
                                         }
-                                        if raw_str.contains("newguy") && !dn.contains("newguy") {
+                                        if !searching_ous && is_ou {
+                                            continue;
+                                        }
+                                        if !searching_ous
+                                            && raw_str.contains("newguy")
+                                            && !dn.contains("newguy")
+                                        {
                                             continue;
                                         }
                                         let owned: Vec<(String, Vec<String>)> = attrs
@@ -2054,6 +2399,31 @@ mod tests {
                                 };
                                 let _ = sock.write_all(&resp).await;
                             }
+                            0x6c => {
+                                // ModifyDNRequest (entry, newrdn, deleteoldrdn, [0] newSuperior)
+                                let (_, entry_b, r1) = parse_ber_tlv(op_body).unwrap();
+                                let old_dn = String::from_utf8_lossy(entry_b).to_string();
+                                let (_, newrdn_b, r2) = parse_ber_tlv(r1).unwrap();
+                                let new_rdn = String::from_utf8_lossy(newrdn_b).to_string();
+                                let (_, _del_b, r3) = parse_ber_tlv(r2).unwrap();
+                                let (_, sup_b, _) = parse_ber_tlv(r3).unwrap();
+                                let new_sup = String::from_utf8_lossy(sup_b).to_string();
+                                let new_dn = format!("{new_rdn},{new_sup}");
+                                let resp = {
+                                    let mut g = dir_conn.lock().unwrap();
+                                    if let Some(attrs) = g.entries.remove(&old_dn) {
+                                        g.entries.insert(new_dn, attrs);
+                                        build_ldap_msg(msg_id, 0x6d, &build_ldap_result_body(0, ""))
+                                    } else {
+                                        build_ldap_msg(
+                                            msg_id,
+                                            0x6d,
+                                            &build_ldap_result_body(32, "noSuchObject"),
+                                        )
+                                    }
+                                };
+                                let _ = sock.write_all(&resp).await;
+                            }
                             0x4a => {
                                 // DelRequest
                                 let dn = String::from_utf8_lossy(op_body).to_string();
@@ -2091,7 +2461,11 @@ mod tests {
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].username, "柴正英");
 
-        // 2. Create a new LDAP user -> auto-detects `ou=users,dc=cangling,dc=cn` and `cn=` RDN!
+        // 2. Ensure sub-OU `ou=hq,ou=users,dc=cangling,dc=cn` and create a new LDAP user directly in root `ou=users`
+        ensure_ldap_organizational_unit(&cfg, "ou=hq,ou=users,dc=cangling,dc=cn", Some("总部研发"))
+            .await
+            .unwrap();
+
         let created = create_ldap_directory_user(
             &cfg,
             "newguy",
@@ -2099,37 +2473,46 @@ mod tests {
             Some("新同事"),
             Some("newguy@cangling.cn"),
             Some("13912345678"),
+            None,
         )
         .await
         .unwrap();
         assert_eq!(created.dn, "cn=newguy,ou=users,dc=cangling,dc=cn");
 
-        // 3. Modify LDAP user attributes & clear phone
-        update_ldap_directory_user(
+        // 3. Modify LDAP user attributes & move them into sub-OU `ou=hq,ou=users,dc=cangling,dc=cn` via ModifyDNRequest
+        let moved_dn = update_ldap_directory_user(
             &cfg,
             Some(&created.dn),
             "newguy",
             "新同事(已更新)",
             Some("updated@cangling.cn"),
             None,
+            Some("ou=hq,ou=users,dc=cangling,dc=cn"),
         )
         .await
         .unwrap();
+        assert_eq!(moved_dn, "cn=newguy,ou=hq,ou=users,dc=cangling,dc=cn");
 
-        // 4. Reset LDAP user password
-        set_ldap_directory_password(&cfg, Some(&created.dn), "newguy", "ResetPass456!")
+        // 4. Reset LDAP user password & verify directory snapshot discovers sub-OU
+        set_ldap_directory_password(&cfg, Some(&moved_dn), "newguy", "ResetPass456!")
             .await
             .unwrap();
 
-        let (users_after, _) = fetch_all_ldap_users(&cfg).await.unwrap();
-        assert_eq!(users_after.len(), 2);
-        let edited = users_after.iter().find(|u| u.username == "newguy").unwrap();
+        let snap = fetch_ldap_directory_snapshot(&cfg).await.unwrap();
+        assert!(
+            snap.ous
+                .iter()
+                .any(|o| o.dn == "ou=hq,ou=users,dc=cangling,dc=cn")
+        );
+        assert_eq!(snap.users.len(), 2);
+        let edited = snap.users.iter().find(|u| u.username == "newguy").unwrap();
+        assert_eq!(edited.dn, "cn=newguy,ou=hq,ou=users,dc=cangling,dc=cn");
         assert_eq!(edited.display_name.as_deref(), Some("新同事(已更新)"));
         assert_eq!(edited.email.as_deref(), Some("updated@cangling.cn"));
         assert_eq!(edited.phone, None);
 
         // 5. Delete LDAP user
-        delete_ldap_directory_user(&cfg, Some(&created.dn), "newguy")
+        delete_ldap_directory_user(&cfg, Some(&moved_dn), "newguy")
             .await
             .unwrap();
         let (users_final, _) = fetch_all_ldap_users(&cfg).await.unwrap();
