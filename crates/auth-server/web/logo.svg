@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <!-- Outer C-orbit security ring -->
+  <path d="M24.485 7.515A12 12 0 1 0 24.485 24.485" stroke="currentColor" stroke-width="2.5" stroke-linecap="square"/>
+  <!-- Rotated 45-deg cryptographic key-diamond -->
+  <path d="M16 9.5L22.5 16L16 22.5L9.5 16Z" stroke="#299764" stroke-width="2.1"/>
+  <!-- Center identity core -->
+  <rect x="14.2" y="14.2" width="3.6" height="3.6" transform="rotate(45 16 16)" fill="#299764"/>
+  <!-- Orbiting verification node -->
+  <circle cx="25.5" cy="16" r="2.2" fill="#299764"/>
+</svg>

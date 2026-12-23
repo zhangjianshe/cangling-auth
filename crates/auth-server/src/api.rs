@@ -1,0 +1,2330 @@
+use auth_core::{
+    AuditLogView, AuthError, DcrPolicyConfig, DcrTokenView, Jwk, OAuthClientView, OrganizationView,
+    RoleView, ScopeView, SigningAlgorithm, SigningKeyView, SsoSessionView, UserView,
+    generate_keypair, generate_opaque_token, sha256_hex, validate_oauth21_redirect_uri,
+};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::{
+    db::{
+        SETTING_DCR_POLICY, SETTING_LDAP_CONFIG, db_err, get_json_setting, hash_password,
+        load_user_with_claims, save_json_setting, verify_password, write_audit_log,
+    },
+    ldap::{
+        LdapAuthConfig, LdapAuthPublicView, LdapTestResult, authenticate_ldap_user,
+        test_ldap_connection,
+    },
+    oidc::revoke_refresh_family,
+    state::{
+        ApiError, AppState, SSO_COOKIE_NAME, build_sso_clear_cookie, build_sso_set_cookie,
+        extract_client_ip, extract_cookie, extract_user_agent, require_admin,
+        require_authenticated_user, resolve_sso_session,
+    },
+};
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub service: &'static str,
+    pub version: &'static str,
+    pub status: &'static str,
+    pub database: &'static str,
+    pub issuer: String,
+    pub active_kid: Option<String>,
+    pub active_alg: Option<String>,
+    pub ldap_enabled: bool,
+    pub dcr_enabled: bool,
+}
+
+/// `GET /health`
+pub async fn health_handler(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+    let key_row = sqlx::query(
+        "SELECT kid, alg FROM ca_signing_keys WHERE status = 'active' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let ldap_enabled = state.ldap_config.read().await.enabled;
+    let dcr: DcrPolicyConfig = get_json_setting(&state.pool, SETTING_DCR_POLICY).await;
+
+    Ok(Json(HealthResponse {
+        service: "cangling-auth",
+        version: env!("CARGO_PKG_VERSION"),
+        status: "ok",
+        database: "sqlite-wal",
+        issuer: state.issuer_url.clone(),
+        active_kid: key_row.as_ref().map(|r| r.get("kid")),
+        active_alg: key_row.as_ref().map(|r| r.get("alg")),
+        ldap_enabled,
+        dcr_enabled: dcr.enabled,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicConfigResponse {
+    pub service: &'static str,
+    pub version: &'static str,
+    pub issuer: String,
+    pub ldap_enabled: bool,
+    pub dcr_enabled: bool,
+}
+
+/// `GET /api/v1/auth/public-config`
+pub async fn public_config_handler(
+    State(state): State<AppState>,
+) -> Result<Json<PublicConfigResponse>, ApiError> {
+    let ldap_enabled = state.ldap_config.read().await.enabled;
+    let dcr: DcrPolicyConfig = get_json_setting(&state.pool, SETTING_DCR_POLICY).await;
+    Ok(Json(PublicConfigResponse {
+        service: "cangling-auth",
+        version: env!("CARGO_PKG_VERSION"),
+        issuer: state.issuer_url,
+        ldap_enabled,
+        dcr_enabled: dcr.enabled,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginPayload {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoginResponse {
+    pub user: UserView,
+    pub session_id: String,
+    pub is_admin: bool,
+}
+
+/// `POST /api/v1/auth/login`
+pub async fn login_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<LoginPayload>,
+) -> Result<Response, ApiError> {
+    let ip = extract_client_ip(&headers);
+    let ua = extract_user_agent(&headers);
+    let login_id = payload.username.trim();
+    if login_id.is_empty() || payload.password.is_empty() {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "请输入账号与登录密码".into(),
+        )));
+    }
+
+    // 1. Check local SQLite account first (by username or email)
+    let local_row = sqlx::query(
+        "SELECT id, username, password_hash, auth_source, status FROM ca_users WHERE username = ? OR email = ? LIMIT 1",
+    )
+    .bind(login_id)
+    .bind(login_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let mut authed_user_id: Option<String> = None;
+    let mut amr = "pwd";
+
+    if let Some(ref r) = local_row {
+        let status: String = r.get("status");
+        if status != "active" {
+            write_audit_log(
+                &state.pool,
+                "auth.login",
+                Some(r.get::<&str, _>("id")),
+                r.get::<&str, _>("username"),
+                None,
+                &ip,
+                "denied",
+                json!({ "reason": "account_disabled" }),
+            )
+            .await;
+            return Err(ApiError(AuthError::AccessDenied("该账号已被停用".into())));
+        }
+        let source: String = r.get("auth_source");
+        if source == "local"
+            && let Some(pwd_hash) = r.get::<Option<String>, _>("password_hash")
+            && verify_password(&payload.password, &pwd_hash)
+        {
+            authed_user_id = Some(r.get("id"));
+        }
+    }
+
+    // 2. Fallback / Federation via upstream LDAP / AD when enabled
+    if authed_user_id.is_none() {
+        let ldap_cfg = state.ldap_config.read().await.clone();
+        if ldap_cfg.enabled
+            && let Some(ldap_user) =
+                authenticate_ldap_user(&ldap_cfg, login_id, &payload.password).await?
+        {
+            let uid = upsert_ldap_user(&state.pool, &ldap_cfg, &ldap_user).await?;
+            authed_user_id = Some(uid);
+            amr = "ldap";
+        }
+    }
+
+    let Some(user_id) = authed_user_id else {
+        write_audit_log(
+            &state.pool,
+            "auth.login",
+            None,
+            login_id,
+            None,
+            &ip,
+            "failure",
+            json!({ "reason": "invalid_credentials" }),
+        )
+        .await;
+        return Err(ApiError(AuthError::Unauthorized("账号或密码不正确".into())));
+    };
+
+    let now_iso = Utc::now().to_rfc3339();
+    let now_ts = Utc::now().timestamp();
+    sqlx::query("UPDATE ca_users SET last_login_at = ?, updated_at = ? WHERE id = ?")
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(&user_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+
+    let user = load_user_with_claims(&state.pool, &user_id)
+        .await?
+        .ok_or_else(|| AuthError::Internal("Failed to load authenticated user".into()))?;
+    if user.status != "active" {
+        return Err(ApiError(AuthError::AccessDenied("该账号已被停用".into())));
+    }
+
+    let raw_session_token = generate_opaque_token("ca_sso_", 32);
+    let token_hash = sha256_hex(&raw_session_token);
+    let session_id = Uuid::new_v4().to_string();
+    let expires_at = now_ts + state.sso_ttl_secs;
+
+    sqlx::query(
+        r#"
+        INSERT INTO ca_sso_sessions (
+            id, token_hash, user_id, amr, ip_addr, user_agent,
+            auth_time, expires_at, last_active_at, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&session_id)
+    .bind(&token_hash)
+    .bind(&user.id)
+    .bind(amr)
+    .bind(&ip)
+    .bind(&ua)
+    .bind(now_ts)
+    .bind(expires_at)
+    .bind(now_ts)
+    .bind(&now_iso)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "auth.login",
+        Some(&user.id),
+        &user.username,
+        None,
+        &ip,
+        "success",
+        json!({ "amr": amr, "session_id": session_id }),
+    )
+    .await;
+
+    let is_admin = user.roles.iter().any(|r| r == "admin");
+    let cookie = build_sso_set_cookie(&raw_session_token, state.sso_ttl_secs, state.cookie_secure);
+    let mut resp = (
+        StatusCode::OK,
+        Json(LoginResponse {
+            user,
+            session_id,
+            is_admin,
+        }),
+    )
+        .into_response();
+    if let Ok(hv) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
+}
+
+async fn upsert_ldap_user(
+    pool: &sqlx::SqlitePool,
+    cfg: &LdapAuthConfig,
+    ldap_user: &crate::ldap::LdapAuthenticatedUser,
+) -> Result<String, AuthError> {
+    let now = Utc::now().to_rfc3339();
+    let existing = sqlx::query("SELECT id, status FROM ca_users WHERE username = ? LIMIT 1")
+        .bind(&ldap_user.username)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+
+    let org_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM ca_organizations WHERE id = ?")
+            .bind(&cfg.default_org_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+    let org_id = org_exists.as_deref();
+
+    let user_id = if let Some(r) = existing {
+        let id: String = r.get("id");
+        sqlx::query(
+            r#"
+            UPDATE ca_users
+            SET display_name = COALESCE(?, display_name),
+                email = COALESCE(?, email),
+                email_verified = CASE WHEN ? IS NOT NULL THEN 1 ELSE email_verified END,
+                ldap_dn = ?,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(ldap_user.display_name.as_deref())
+        .bind(ldap_user.email.as_deref())
+        .bind(ldap_user.email.as_deref())
+        .bind(&ldap_user.dn)
+        .bind(&now)
+        .bind(&id)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+        id
+    } else {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO ca_users (
+                id, username, email, email_verified, display_name,
+                auth_source, ldap_dn, org_id, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, 'ldap', ?, ?, 'active', ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(&ldap_user.username)
+        .bind(ldap_user.email.as_deref())
+        .bind(if ldap_user.email.is_some() { 1 } else { 0 })
+        .bind(ldap_user.display_name.as_deref().unwrap_or(&ldap_user.username))
+        .bind(&ldap_user.dn)
+        .bind(org_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+        id
+    };
+
+    // Ensure configured default_role exists & is assigned
+    let role_exists: Option<String> = sqlx::query_scalar("SELECT name FROM ca_roles WHERE name = ?")
+        .bind(&cfg.default_role)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+    let default_role = role_exists.as_deref().unwrap_or("viewer");
+    sqlx::query(
+        "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&user_id)
+    .bind(default_role)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+
+    if ldap_user.is_admin_group {
+        sqlx::query(
+            "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, 'admin', ?)",
+        )
+        .bind(&user_id)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    }
+
+    Ok(user_id)
+}
+
+/// `POST /api/v1/auth/logout`
+pub async fn sso_logout_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let ip = extract_client_ip(&headers);
+    if let Some(raw_cookie) = extract_cookie(&headers, SSO_COOKIE_NAME) {
+        let token_hash = sha256_hex(&raw_cookie);
+        if let Some(sess) = resolve_sso_session(&state, &headers).await? {
+            write_audit_log(
+                &state.pool,
+                "auth.logout",
+                Some(&sess.user.id),
+                &sess.user.username,
+                None,
+                &ip,
+                "success",
+                json!({ "session_id": sess.session_id }),
+            )
+            .await;
+        }
+        let _ = sqlx::query("DELETE FROM ca_sso_sessions WHERE token_hash = ?")
+            .bind(&token_hash)
+            .execute(&state.pool)
+            .await;
+    }
+
+    let clear = build_sso_clear_cookie(state.cookie_secure);
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(hv) = header::HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeResponse {
+    pub authenticated: bool,
+    pub is_admin: bool,
+    pub session_id: Option<String>,
+    pub user: Option<UserView>,
+}
+
+/// `GET /api/v1/auth/me`
+pub async fn me_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<MeResponse>, ApiError> {
+    match require_authenticated_user(&state, &headers).await {
+        Ok((user, session_id)) => {
+            let is_admin = user.roles.iter().any(|r| r == "admin");
+            Ok(Json(MeResponse {
+                authenticated: true,
+                is_admin,
+                session_id,
+                user: Some(user),
+            }))
+        }
+        Err(_) => Ok(Json(MeResponse {
+            authenticated: false,
+            is_admin: false,
+            session_id: None,
+            user: None,
+        })),
+    }
+}
+
+// ============================================================================
+// Self-Service Account Center APIs (/api/v1/account/*)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProfilePayload {
+    pub display_name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+pub async fn update_my_profile_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateProfilePayload>,
+) -> Result<Json<UserView>, ApiError> {
+    let (user, _) = require_authenticated_user(&state, &headers).await?;
+    let now = Utc::now().to_rfc3339();
+    let email_clean = payload
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    sqlx::query(
+        r#"
+        UPDATE ca_users
+        SET display_name = ?, email = ?, phone = ?, avatar_url = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(payload.display_name.trim())
+    .bind(email_clean)
+    .bind(payload.phone.unwrap_or_default().trim())
+    .bind(payload.avatar_url.unwrap_or_default().trim())
+    .bind(&now)
+    .bind(&user.id)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let updated = load_user_with_claims(&state.pool, &user.id)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangeMyPasswordPayload {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+pub async fn change_my_password_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangeMyPasswordPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, current_sid) = require_authenticated_user(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    if user.auth_source != "local" {
+        return Err(ApiError(AuthError::Conflict(
+            "该账号由外部 LDAP 目录托管，请联系目录管理员修改密码".into(),
+        )));
+    }
+    if payload.new_password.len() < 8 {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "新密码长度至少需要 8 位字符".into(),
+        )));
+    }
+
+    let current_hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM ca_users WHERE id = ?")
+            .bind(&user.id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?
+            .flatten();
+    let Some(ref h) = current_hash else {
+        return Err(ApiError(AuthError::Unauthorized("当前密码校验失败".into())));
+    };
+    if !verify_password(&payload.current_password, h) {
+        return Err(ApiError(AuthError::Unauthorized("当前旧密码不正确".into())));
+    }
+
+    let new_hash = hash_password(&payload.new_password)?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE ca_users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?",
+    )
+    .bind(&new_hash)
+    .bind(&now)
+    .bind(&user.id)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    // Revoke other browser sessions for this user
+    if let Some(ref sid) = current_sid {
+        let _ = sqlx::query("DELETE FROM ca_sso_sessions WHERE user_id = ? AND id != ?")
+            .bind(&user.id)
+            .bind(sid)
+            .execute(&state.pool)
+            .await;
+    }
+
+    write_audit_log(
+        &state.pool,
+        "account.password_changed",
+        Some(&user.id),
+        &user.username,
+        None,
+        &ip,
+        "success",
+        json!({}),
+    )
+    .await;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn list_my_sessions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SsoSessionView>>, ApiError> {
+    let (user, current_sid) = require_authenticated_user(&state, &headers).await?;
+    let now_ts = Utc::now().timestamp();
+    let rows = sqlx::query(
+        r#"
+        SELECT id, user_id, amr, ip_addr, user_agent, auth_time, expires_at, last_active_at, created_at
+        FROM ca_sso_sessions
+        WHERE user_id = ? AND expires_at > ?
+        ORDER BY last_active_at DESC
+        "#,
+    )
+    .bind(&user.id)
+    .bind(now_ts)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let list = rows
+        .into_iter()
+        .map(|r| {
+            let id: String = r.get("id");
+            let is_current = current_sid.as_deref() == Some(id.as_str());
+            SsoSessionView {
+                id,
+                user_id: r.get("user_id"),
+                username: user.username.clone(),
+                amr: r.get("amr"),
+                ip_addr: r.get("ip_addr"),
+                user_agent: r.get("user_agent"),
+                auth_time: r.get("auth_time"),
+                expires_at: r.get("expires_at"),
+                last_active_at: r.get("last_active_at"),
+                is_current,
+                created_at: r.get("created_at"),
+            }
+        })
+        .collect();
+    Ok(Json(list))
+}
+
+pub async fn revoke_my_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, _) = require_authenticated_user(&state, &headers).await?;
+    sqlx::query("DELETE FROM ca_sso_sessions WHERE id = ? AND user_id = ?")
+        .bind(&session_id)
+        .bind(&user.id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserConsentView {
+    pub client_id: String,
+    pub client_name: String,
+    pub granted_scopes: String,
+    pub updated_at: String,
+}
+
+pub async fn list_my_consents_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserConsentView>>, ApiError> {
+    let (user, _) = require_authenticated_user(&state, &headers).await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT c.client_id, COALESCE(cl.client_name, c.client_id) AS client_name,
+               c.granted_scopes, c.updated_at
+        FROM ca_user_consents c
+        LEFT JOIN ca_oauth_clients cl ON cl.client_id = c.client_id
+        WHERE c.user_id = ?
+        ORDER BY c.updated_at DESC
+        "#,
+    )
+    .bind(&user.id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let list = rows
+        .into_iter()
+        .map(|r| UserConsentView {
+            client_id: r.get("client_id"),
+            client_name: r.get("client_name"),
+            granted_scopes: r.get("granted_scopes"),
+            updated_at: r.get("updated_at"),
+        })
+        .collect();
+    Ok(Json(list))
+}
+
+pub async fn revoke_my_consent_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, _) = require_authenticated_user(&state, &headers).await?;
+    let now_ts = Utc::now().timestamp();
+    sqlx::query("DELETE FROM ca_user_consents WHERE user_id = ? AND client_id = ?")
+        .bind(&user.id)
+        .bind(&client_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+
+    let families: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT family_id FROM ca_refresh_tokens WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&user.id)
+    .bind(&client_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+    for fam in families {
+        revoke_refresh_family(&state.pool, &fam, now_ts, "user_consent_revoked").await?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ============================================================================
+// Admin Management APIs (/api/v1/admin/*)
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+pub struct AdminOverviewResponse {
+    pub issuer_url: String,
+    pub version: &'static str,
+    pub total_users: i64,
+    pub ldap_users: i64,
+    pub total_orgs: i64,
+    pub active_clients: i64,
+    pub dcr_clients: i64,
+    pub active_sso_sessions: i64,
+    pub active_refresh_families: i64,
+    pub tokens_issued_24h: i64,
+    pub security_alerts_total: i64,
+    pub active_key_kid: String,
+    pub active_key_alg: String,
+    pub retired_keys_count: i64,
+    pub ldap_enabled: bool,
+    pub dcr_enabled: bool,
+    pub dcr_mode: String,
+}
+
+pub async fn admin_overview_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminOverviewResponse>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let now_ts = Utc::now().timestamp();
+    let since_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+
+    let total_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ca_users")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(db_err)?;
+    let ldap_users: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_users WHERE auth_source = 'ldap'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+    let total_orgs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ca_organizations")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(db_err)?;
+    let active_clients: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_oauth_clients WHERE status = 'active'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+    let dcr_clients: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_oauth_clients WHERE created_via = 'dcr'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+    let active_sso_sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_sso_sessions WHERE expires_at > ?")
+            .bind(now_ts)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+    let active_refresh_families: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT family_id) FROM ca_refresh_tokens WHERE rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
+    )
+    .bind(now_ts)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(db_err)?;
+    let tokens_issued_24h: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ca_audit_logs WHERE event_type IN ('oauth.token_issued', 'oauth.token_refreshed', 'oauth.client_credentials_issued') AND created_at >= ?",
+    )
+    .bind(&since_24h)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(db_err)?;
+    let security_alerts_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ca_audit_logs WHERE outcome IN ('failure', 'denied')",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let active_key = sqlx::query(
+        "SELECT kid, alg FROM ca_signing_keys WHERE status = 'active' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(db_err)?;
+    let retired_keys_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ca_signing_keys WHERE status = 'retired'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+
+    let ldap_enabled = state.ldap_config.read().await.enabled;
+    let dcr: DcrPolicyConfig = get_json_setting(&state.pool, SETTING_DCR_POLICY).await;
+
+    Ok(Json(AdminOverviewResponse {
+        issuer_url: state.issuer_url,
+        version: env!("CARGO_PKG_VERSION"),
+        total_users,
+        ldap_users,
+        total_orgs,
+        active_clients,
+        dcr_clients,
+        active_sso_sessions,
+        active_refresh_families,
+        tokens_issued_24h,
+        security_alerts_total,
+        active_key_kid: active_key
+            .as_ref()
+            .map(|r| r.get("kid"))
+            .unwrap_or_else(|| "none".into()),
+        active_key_alg: active_key
+            .as_ref()
+            .map(|r| r.get("alg"))
+            .unwrap_or_else(|| "RS256".into()),
+        retired_keys_count,
+        ldap_enabled,
+        dcr_enabled: dcr.enabled,
+        dcr_mode: dcr.mode,
+    }))
+}
+
+// --- Users CRUD ---
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UserListQuery {
+    pub q: Option<String>,
+}
+
+pub async fn admin_list_users_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UserListQuery>,
+) -> Result<Json<Vec<UserView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let kw = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
+
+    let ids: Vec<String> = if let Some(pattern) = kw {
+        sqlx::query_scalar(
+            "SELECT id FROM ca_users WHERE username LIKE ? OR display_name LIKE ? OR email LIKE ? ORDER BY created_at DESC",
+        )
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_err)?
+    } else {
+        sqlx::query_scalar("SELECT id FROM ca_users ORDER BY created_at DESC")
+            .fetch_all(&state.pool)
+            .await
+            .map_err(db_err)?
+    };
+
+    let mut users = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(u) = load_user_with_claims(&state.pool, &id).await? {
+            users.push(u);
+        }
+    }
+    Ok(Json(users))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUserPayload {
+    pub username: String,
+    pub password: String,
+    pub email: Option<String>,
+    pub email_verified: Option<bool>,
+    pub display_name: Option<String>,
+    pub phone: Option<String>,
+    pub org_id: Option<String>,
+    pub roles: Option<Vec<String>>,
+}
+
+pub async fn admin_create_user_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateUserPayload>,
+) -> Result<(StatusCode, Json<UserView>), ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let username = payload.username.trim();
+    if username.len() < 2 {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "用户名长度至少 2 个字符".into(),
+        )));
+    }
+    if payload.password.len() < 8 {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "密码长度至少 8 个字符".into(),
+        )));
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let pwd_hash = hash_password(&payload.password)?;
+    let now = Utc::now().to_rfc3339();
+    let email_clean = payload
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let org_clean = payload
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    sqlx::query(
+        r#"
+        INSERT INTO ca_users (
+            id, username, email, email_verified, display_name, phone,
+            password_hash, auth_source, org_id, status, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'local', ?, 'active', ?, ?)
+        "#,
+    )
+    .bind(&id)
+    .bind(username)
+    .bind(email_clean)
+    .bind(if payload.email_verified.unwrap_or(true) { 1 } else { 0 })
+    .bind(payload.display_name.as_deref().unwrap_or(username).trim())
+    .bind(payload.phone.unwrap_or_default().trim())
+    .bind(&pwd_hash)
+    .bind(org_clean)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let roles = payload.roles.unwrap_or_else(|| vec!["viewer".into()]);
+    for r in &roles {
+        sqlx::query(
+            "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(r.trim())
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    }
+
+    write_audit_log(
+        &state.pool,
+        "admin.user_created",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "target_user_id": id, "username": username, "roles": roles }),
+    )
+    .await;
+
+    let created = load_user_with_claims(&state.pool, &id)
+        .await?
+        .ok_or_else(|| AuthError::Internal("Created user missing".into()))?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserPayload {
+    pub display_name: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub phone: Option<String>,
+    pub org_id: Option<String>,
+    pub status: String,
+    pub roles: Vec<String>,
+}
+
+pub async fn admin_update_user_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(payload): Json<UpdateUserPayload>,
+) -> Result<Json<UserView>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    if !matches!(payload.status.as_str(), "active" | "disabled") {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "status 仅支持 active 或 disabled".into(),
+        )));
+    }
+    if admin.id.as_deref() == Some(user_id.as_str()) {
+        if payload.status != "active" {
+            return Err(ApiError(AuthError::Conflict("不能停用当前登录的管理员自身".into())));
+        }
+        if !payload.roles.iter().any(|r| r == "admin") {
+            return Err(ApiError(AuthError::Conflict(
+                "不能移除当前登录管理员自身的 admin 角色".into(),
+            )));
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let email_clean = payload
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let org_clean = payload
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    sqlx::query(
+        r#"
+        UPDATE ca_users
+        SET display_name = ?, email = ?, email_verified = ?, phone = ?, org_id = ?, status = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(payload.display_name.trim())
+    .bind(email_clean)
+    .bind(if payload.email_verified { 1 } else { 0 })
+    .bind(payload.phone.unwrap_or_default().trim())
+    .bind(org_clean)
+    .bind(&payload.status)
+    .bind(&now)
+    .bind(&user_id)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    sqlx::query("DELETE FROM ca_user_roles WHERE user_id = ?")
+        .bind(&user_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    for r in &payload.roles {
+        sqlx::query(
+            "INSERT OR IGNORE INTO ca_user_roles (user_id, role_name, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&user_id)
+        .bind(r.trim())
+        .bind(&now)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    }
+
+    if payload.status == "disabled" {
+        let _ = sqlx::query("DELETE FROM ca_sso_sessions WHERE user_id = ?")
+            .bind(&user_id)
+            .execute(&state.pool)
+            .await;
+    }
+
+    write_audit_log(
+        &state.pool,
+        "admin.user_updated",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "target_user_id": user_id, "status": payload.status, "roles": payload.roles }),
+    )
+    .await;
+
+    let updated = load_user_with_claims(&state.pool, &user_id)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("User not found".into()))?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordPayload {
+    pub new_password: String,
+}
+
+pub async fn admin_reset_user_password_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Json(payload): Json<ResetPasswordPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    if payload.new_password.len() < 8 {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "重置密码长度至少 8 位字符".into(),
+        )));
+    }
+
+    let pwd_hash = hash_password(&payload.new_password)?;
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE ca_users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .bind(&pwd_hash)
+        .bind(&now)
+        .bind(&user_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.user_password_reset",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "target_user_id": user_id }),
+    )
+    .await;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn admin_delete_user_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    if admin.id.as_deref() == Some(user_id.as_str()) {
+        return Err(ApiError(AuthError::Conflict("不能删除当前登录管理员自身".into())));
+    }
+    sqlx::query("DELETE FROM ca_users WHERE id = ?")
+        .bind(&user_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    write_audit_log(
+        &state.pool,
+        "admin.user_deleted",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "target_user_id": user_id }),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- Organizations CRUD ---
+
+pub async fn admin_list_orgs_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<OrganizationView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT o.id, o.slug, o.name, o.description, o.created_at,
+               (SELECT COUNT(*) FROM ca_users u WHERE u.org_id = o.id) AS member_count
+        FROM ca_organizations o
+        ORDER BY o.created_at ASC
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| OrganizationView {
+                id: r.get("id"),
+                slug: r.get("slug"),
+                name: r.get("name"),
+                description: r.get("description"),
+                member_count: r.get("member_count"),
+                created_at: r.get("created_at"),
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OrgPayload {
+    pub slug: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+pub async fn admin_create_org_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<OrgPayload>,
+) -> Result<(StatusCode, Json<OrganizationView>), ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let slug = payload.slug.trim().to_ascii_lowercase();
+    if slug.len() < 2 {
+        return Err(ApiError(AuthError::InvalidRequest("组织标识 slug 至少 2 个字符".into())));
+    }
+    let id = format!("org-{slug}");
+    let now = Utc::now().to_rfc3339();
+    let desc = payload.description.unwrap_or_default();
+    sqlx::query(
+        "INSERT INTO ca_organizations (id, slug, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&slug)
+    .bind(payload.name.trim())
+    .bind(desc.trim())
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(OrganizationView {
+            id,
+            slug,
+            name: payload.name.trim().to_string(),
+            description: desc.trim().to_string(),
+            member_count: 0,
+            created_at: now,
+        }),
+    ))
+}
+
+pub async fn admin_delete_org_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(org_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    if org_id == "org-cangling" {
+        return Err(ApiError(AuthError::Conflict("默认根组织 org-cangling 不可删除".into())));
+    }
+    sqlx::query("DELETE FROM ca_organizations WHERE id = ?")
+        .bind(&org_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- Roles & Scopes ---
+
+pub async fn admin_list_roles_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RoleView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT r.name, r.description, r.is_builtin, r.created_at,
+               (SELECT COUNT(*) FROM ca_user_roles ur WHERE ur.role_name = r.name) AS user_count
+        FROM ca_roles r
+        ORDER BY r.is_builtin DESC, r.name ASC
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| RoleView {
+                name: r.get("name"),
+                description: r.get("description"),
+                is_builtin: r.get::<i64, _>("is_builtin") != 0,
+                user_count: r.get("user_count"),
+                created_at: r.get("created_at"),
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRolePayload {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+pub async fn admin_create_role_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateRolePayload>,
+) -> Result<(StatusCode, Json<RoleView>), ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let name = payload.name.trim().to_ascii_lowercase();
+    if name.len() < 2 {
+        return Err(ApiError(AuthError::InvalidRequest("角色名称至少 2 个字符".into())));
+    }
+    let now = Utc::now().to_rfc3339();
+    let desc = payload.description.unwrap_or_default();
+    sqlx::query(
+        "INSERT INTO ca_roles (name, description, is_builtin, created_at) VALUES (?, ?, 0, ?)",
+    )
+    .bind(&name)
+    .bind(desc.trim())
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(RoleView {
+            name,
+            description: desc,
+            is_builtin: false,
+            user_count: 0,
+            created_at: now,
+        }),
+    ))
+}
+
+pub async fn admin_delete_role_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let is_builtin: Option<i64> =
+        sqlx::query_scalar("SELECT is_builtin FROM ca_roles WHERE name = ?")
+            .bind(&name)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+    if is_builtin == Some(1) {
+        return Err(ApiError(AuthError::Conflict("系统内置角色不可删除".into())));
+    }
+    sqlx::query("DELETE FROM ca_roles WHERE name = ?")
+        .bind(&name)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn admin_list_scopes_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ScopeView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let rows = sqlx::query(
+        "SELECT name, description, is_default, is_builtin, created_at FROM ca_scopes ORDER BY is_builtin DESC, name ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| ScopeView {
+                name: r.get("name"),
+                description: r.get("description"),
+                is_default: r.get::<i64, _>("is_default") != 0,
+                is_builtin: r.get::<i64, _>("is_builtin") != 0,
+                created_at: r.get("created_at"),
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateScopePayload {
+    pub name: String,
+    pub description: Option<String>,
+    pub is_default: Option<bool>,
+}
+
+pub async fn admin_create_scope_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateScopePayload>,
+) -> Result<(StatusCode, Json<ScopeView>), ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let name = payload.name.trim();
+    if name.len() < 2 || name.contains(char::is_whitespace) {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "Scope 名称不能包含空白字符且至少 2 个字符".into(),
+        )));
+    }
+    let now = Utc::now().to_rfc3339();
+    let desc = payload.description.unwrap_or_default();
+    let is_def = payload.is_default.unwrap_or(false);
+    sqlx::query(
+        "INSERT INTO ca_scopes (name, description, is_default, is_builtin, created_at) VALUES (?, ?, ?, 0, ?)",
+    )
+    .bind(name)
+    .bind(desc.trim())
+    .bind(if is_def { 1 } else { 0 })
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ScopeView {
+            name: name.to_string(),
+            description: desc,
+            is_default: is_def,
+            is_builtin: false,
+            created_at: now,
+        }),
+    ))
+}
+
+pub async fn admin_delete_scope_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let is_builtin: Option<i64> =
+        sqlx::query_scalar("SELECT is_builtin FROM ca_scopes WHERE name = ?")
+            .bind(&name)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+    if is_builtin == Some(1) {
+        return Err(ApiError(AuthError::Conflict("标准内置 Scope 不可删除".into())));
+    }
+    sqlx::query("DELETE FROM ca_scopes WHERE name = ?")
+        .bind(&name)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- OAuth 2.1 Clients CRUD ---
+
+fn row_to_client_view(r: &sqlx::sqlite::SqliteRow) -> OAuthClientView {
+    OAuthClientView {
+        client_id: r.get("client_id"),
+        client_name: r.get("client_name"),
+        description: r.get("description"),
+        client_uri: r.get("client_uri"),
+        logo_uri: r.get("logo_uri"),
+        client_type: r.get("client_type"),
+        token_endpoint_auth_method: r.get("token_endpoint_auth_method"),
+        has_client_secret: r
+            .get::<Option<String>, _>("client_secret_hash")
+            .filter(|s| !s.is_empty())
+            .is_some(),
+        redirect_uris: serde_json::from_str(r.get::<&str, _>("redirect_uris_json"))
+            .unwrap_or_default(),
+        post_logout_redirect_uris: serde_json::from_str(
+            r.get::<&str, _>("post_logout_redirect_uris_json"),
+        )
+        .unwrap_or_default(),
+        grant_types: serde_json::from_str(r.get::<&str, _>("grant_types_json")).unwrap_or_default(),
+        response_types: serde_json::from_str(r.get::<&str, _>("response_types_json"))
+            .unwrap_or_default(),
+        allowed_scopes: r.get("allowed_scopes"),
+        require_pkce: r.get::<i64, _>("require_pkce") != 0,
+        skip_consent: r.get::<i64, _>("skip_consent") != 0,
+        access_token_ttl_secs: r.get("access_token_ttl_secs"),
+        refresh_token_ttl_secs: r.get("refresh_token_ttl_secs"),
+        created_via: r.get("created_via"),
+        status: r.get("status"),
+        created_at: r.get("created_at"),
+    }
+}
+
+pub async fn admin_list_clients_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<OAuthClientView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let rows = sqlx::query("SELECT * FROM ca_oauth_clients ORDER BY created_at DESC")
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(rows.iter().map(row_to_client_view).collect()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertClientPayload {
+    pub client_id: Option<String>,
+    pub client_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub client_uri: String,
+    pub client_type: String,
+    pub token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+    pub grant_types: Vec<String>,
+    pub allowed_scopes: String,
+    pub skip_consent: bool,
+    pub access_token_ttl_secs: Option<i64>,
+    pub refresh_token_ttl_secs: Option<i64>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreatedClientResponse {
+    pub client: OAuthClientView,
+    pub client_secret: Option<String>,
+}
+
+pub async fn admin_create_client_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpsertClientPayload>,
+) -> Result<(StatusCode, Json<CreatedClientResponse>), ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+
+    if !matches!(payload.client_type.as_str(), "public" | "confidential") {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "client_type 仅支持 public 或 confidential".into(),
+        )));
+    }
+    let auth_method = if payload.client_type == "public" {
+        "none".to_string()
+    } else {
+        payload
+            .token_endpoint_auth_method
+            .unwrap_or_else(|| "client_secret_basic".into())
+    };
+
+    let mut clean_redirects = Vec::new();
+    for u in &payload.redirect_uris {
+        if !u.trim().is_empty() {
+            clean_redirects.push(validate_oauth21_redirect_uri(u)?);
+        }
+    }
+    let mut clean_post_logout = Vec::new();
+    for u in &payload.post_logout_redirect_uris {
+        if !u.trim().is_empty() {
+            clean_post_logout.push(validate_oauth21_redirect_uri(u)?);
+        }
+    }
+    if payload.grant_types.iter().any(|g| g == "authorization_code") && clean_redirects.is_empty() {
+        return Err(ApiError(AuthError::InvalidRedirectUri(
+            "启用 authorization_code 模式时必须至少配置一个合法的 Redirect URI".into(),
+        )));
+    }
+
+    let client_id = payload
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ca_app_{}", &Uuid::new_v4().simple().to_string()[..14]));
+
+    let (plain_secret, secret_hash) = if payload.client_type == "confidential" {
+        let sec = generate_opaque_token("ca_sec_", 32);
+        let h = sha256_hex(&sec);
+        (Some(sec), Some(h))
+    } else {
+        (None, None)
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let response_types = if payload.grant_types.iter().any(|g| g == "authorization_code") {
+        vec!["code"]
+    } else {
+        vec![]
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO ca_oauth_clients (
+            client_id, client_secret_hash, client_name, description, client_uri, logo_uri,
+            client_type, token_endpoint_auth_method, redirect_uris_json, post_logout_redirect_uris_json,
+            grant_types_json, response_types_json, allowed_scopes, require_pkce, skip_consent,
+            access_token_ttl_secs, refresh_token_ttl_secs, created_via, status, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 'admin', 'active', ?, ?)
+        "#,
+    )
+    .bind(&client_id)
+    .bind(secret_hash.as_deref())
+    .bind(payload.client_name.trim())
+    .bind(payload.description.trim())
+    .bind(payload.client_uri.trim())
+    .bind(&payload.client_type)
+    .bind(&auth_method)
+    .bind(serde_json::to_string(&clean_redirects).unwrap_or_else(|_| "[]".into()))
+    .bind(serde_json::to_string(&clean_post_logout).unwrap_or_else(|_| "[]".into()))
+    .bind(serde_json::to_string(&payload.grant_types).unwrap_or_else(|_| "[]".into()))
+    .bind(serde_json::to_string(&response_types).unwrap_or_else(|_| "[]".into()))
+    .bind(payload.allowed_scopes.split_whitespace().collect::<Vec<_>>().join(" "))
+    .bind(if payload.skip_consent { 1 } else { 0 })
+    .bind(payload.access_token_ttl_secs.unwrap_or(3600).clamp(60, 86400 * 30))
+    .bind(payload.refresh_token_ttl_secs.unwrap_or(2592000).clamp(300, 86400 * 365))
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.client_created",
+        admin.id.as_deref(),
+        &admin.name,
+        Some(&client_id),
+        &ip,
+        "success",
+        json!({ "client_name": payload.client_name, "client_type": payload.client_type }),
+    )
+    .await;
+
+    let row = sqlx::query("SELECT * FROM ca_oauth_clients WHERE client_id = ?")
+        .bind(&client_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(db_err)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedClientResponse {
+            client: row_to_client_view(&row),
+            client_secret: plain_secret,
+        }),
+    ))
+}
+
+pub async fn admin_update_client_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+    Json(payload): Json<UpsertClientPayload>,
+) -> Result<Json<OAuthClientView>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+
+    let mut clean_redirects = Vec::new();
+    for u in &payload.redirect_uris {
+        if !u.trim().is_empty() {
+            clean_redirects.push(validate_oauth21_redirect_uri(u)?);
+        }
+    }
+    let mut clean_post_logout = Vec::new();
+    for u in &payload.post_logout_redirect_uris {
+        if !u.trim().is_empty() {
+            clean_post_logout.push(validate_oauth21_redirect_uri(u)?);
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let status = payload.status.unwrap_or_else(|| "active".into());
+    let auth_method = if payload.client_type == "public" {
+        "none".to_string()
+    } else {
+        payload
+            .token_endpoint_auth_method
+            .unwrap_or_else(|| "client_secret_basic".into())
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE ca_oauth_clients
+        SET client_name = ?, description = ?, client_uri = ?,
+            token_endpoint_auth_method = ?, redirect_uris_json = ?, post_logout_redirect_uris_json = ?,
+            grant_types_json = ?, allowed_scopes = ?, skip_consent = ?,
+            access_token_ttl_secs = ?, refresh_token_ttl_secs = ?, status = ?, updated_at = ?
+        WHERE client_id = ?
+        "#,
+    )
+    .bind(payload.client_name.trim())
+    .bind(payload.description.trim())
+    .bind(payload.client_uri.trim())
+    .bind(&auth_method)
+    .bind(serde_json::to_string(&clean_redirects).unwrap_or_else(|_| "[]".into()))
+    .bind(serde_json::to_string(&clean_post_logout).unwrap_or_else(|_| "[]".into()))
+    .bind(serde_json::to_string(&payload.grant_types).unwrap_or_else(|_| "[]".into()))
+    .bind(payload.allowed_scopes.split_whitespace().collect::<Vec<_>>().join(" "))
+    .bind(if payload.skip_consent { 1 } else { 0 })
+    .bind(payload.access_token_ttl_secs.unwrap_or(3600).clamp(60, 86400 * 30))
+    .bind(payload.refresh_token_ttl_secs.unwrap_or(2592000).clamp(300, 86400 * 365))
+    .bind(&status)
+    .bind(&now)
+    .bind(&client_id)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.client_updated",
+        admin.id.as_deref(),
+        &admin.name,
+        Some(&client_id),
+        &ip,
+        "success",
+        json!({ "status": status }),
+    )
+    .await;
+
+    let row = sqlx::query("SELECT * FROM ca_oauth_clients WHERE client_id = ?")
+        .bind(&client_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| AuthError::NotFound("Client not found".into()))?;
+    Ok(Json(row_to_client_view(&row)))
+}
+
+pub async fn admin_rotate_client_secret_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+
+    let ctype: Option<String> =
+        sqlx::query_scalar("SELECT client_type FROM ca_oauth_clients WHERE client_id = ?")
+            .bind(&client_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+    if ctype.as_deref() != Some("confidential") {
+        return Err(ApiError(AuthError::Conflict(
+            "仅机密客户端 (confidential) 支持签发或轮换 Client Secret".into(),
+        )));
+    }
+
+    let plain_secret = generate_opaque_token("ca_sec_", 32);
+    let secret_hash = sha256_hex(&plain_secret);
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE ca_oauth_clients SET client_secret_hash = ?, updated_at = ? WHERE client_id = ?",
+    )
+    .bind(&secret_hash)
+    .bind(&now)
+    .bind(&client_id)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.client_secret_rotated",
+        admin.id.as_deref(),
+        &admin.name,
+        Some(&client_id),
+        &ip,
+        "success",
+        json!({}),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "client_id": client_id,
+        "client_secret": plain_secret
+    })))
+}
+
+pub async fn admin_delete_client_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    if client_id == "cangling-pkce-sandbox" {
+        return Err(ApiError(AuthError::Conflict(
+            "内置协议联调沙箱客户端不可删除（可在编辑中停用）".into(),
+        )));
+    }
+    sqlx::query("DELETE FROM ca_oauth_clients WHERE client_id = ?")
+        .bind(&client_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    write_audit_log(
+        &state.pool,
+        "admin.client_deleted",
+        admin.id.as_deref(),
+        &admin.name,
+        Some(&client_id),
+        &ip,
+        "success",
+        json!({}),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- RFC 7591 DCR Policy & Initial Access Tokens ---
+
+#[derive(Debug, Serialize)]
+pub struct AdminDcrOverview {
+    pub policy: DcrPolicyConfig,
+    pub tokens: Vec<DcrTokenView>,
+}
+
+pub async fn admin_get_dcr_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminDcrOverview>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let policy: DcrPolicyConfig = get_json_setting(&state.pool, SETTING_DCR_POLICY).await;
+    let rows = sqlx::query("SELECT * FROM ca_dcr_tokens ORDER BY created_at DESC")
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_err)?;
+
+    let tokens = rows
+        .into_iter()
+        .map(|r| DcrTokenView {
+            id: r.get("id"),
+            name: r.get("name"),
+            max_uses: r.get("max_uses"),
+            used_count: r.get("used_count"),
+            expires_at: r.get("expires_at"),
+            revoked_at: r.get("revoked_at"),
+            created_at: r.get("created_at"),
+        })
+        .collect();
+    Ok(Json(AdminDcrOverview { policy, tokens }))
+}
+
+pub async fn admin_update_dcr_policy_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(policy): Json<DcrPolicyConfig>,
+) -> Result<Json<DcrPolicyConfig>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    if !matches!(policy.mode.as_str(), "token_required" | "open") {
+        return Err(ApiError(AuthError::InvalidRequest(
+            "DCR mode 仅支持 token_required 或 open".into(),
+        )));
+    }
+    save_json_setting(&state.pool, SETTING_DCR_POLICY, &policy).await?;
+    write_audit_log(
+        &state.pool,
+        "admin.dcr_policy_updated",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "enabled": policy.enabled, "mode": policy.mode }),
+    )
+    .await;
+    Ok(Json(policy))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateDcrTokenPayload {
+    pub name: String,
+    pub max_uses: Option<i64>,
+    pub ttl_hours: Option<i64>,
+}
+
+pub async fn admin_create_dcr_token_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateDcrTokenPayload>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let raw_token = generate_opaque_token("ca_dcr_", 32);
+    let token_hash = sha256_hex(&raw_token);
+    let id = Uuid::new_v4().to_string();
+    let now_ts = Utc::now().timestamp();
+    let now_iso = Utc::now().to_rfc3339();
+    let expires_at = payload.ttl_hours.filter(|&h| h > 0).map(|h| now_ts + h * 3600);
+
+    sqlx::query(
+        r#"
+        INSERT INTO ca_dcr_tokens (id, name, token_hash, max_uses, used_count, expires_at, created_by, created_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+        "#,
+    )
+    .bind(&id)
+    .bind(payload.name.trim())
+    .bind(&token_hash)
+    .bind(payload.max_uses)
+    .bind(expires_at)
+    .bind(&admin.name)
+    .bind(&now_iso)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.dcr_token_created",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "id": id, "name": payload.name }),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "name": payload.name.trim(),
+            "initial_access_token": raw_token,
+            "max_uses": payload.max_uses,
+            "expires_at": expires_at,
+            "created_at": now_iso
+        })),
+    ))
+}
+
+pub async fn admin_revoke_dcr_token_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let now_ts = Utc::now().timestamp();
+    sqlx::query("UPDATE ca_dcr_tokens SET revoked_at = ? WHERE id = ?")
+        .bind(now_ts)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- JWKS Signing Keys & Zero-Downtime Key Rotation ---
+
+pub async fn admin_list_keys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SigningKeyView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let rows = sqlx::query(
+        "SELECT kid, alg, status, public_jwk_json, created_at, retired_at FROM ca_signing_keys ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'retired' THEN 1 ELSE 2 END, created_at DESC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let jwk_str: String = r.get("public_jwk_json");
+        if let Ok(public_jwk) = serde_json::from_str::<Jwk>(&jwk_str) {
+            out.push(SigningKeyView {
+                kid: r.get("kid"),
+                alg: r.get("alg"),
+                status: r.get("status"),
+                public_jwk,
+                created_at: r.get("created_at"),
+                retired_at: r.get("retired_at"),
+            });
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RotateKeyPayload {
+    pub alg: Option<String>,
+}
+
+pub async fn admin_rotate_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<RotateKeyPayload>,
+) -> Result<Json<SigningKeyView>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let alg = SigningAlgorithm::parse(payload.alg.as_deref().unwrap_or("RS256"))?;
+    let kp = generate_keypair(alg)?;
+    let jwk_json = serde_json::to_string(&kp.public_jwk)
+        .map_err(|e| AuthError::Internal(format!("Serialize JWK failed: {e}")))?;
+    let now = Utc::now().to_rfc3339();
+
+    let mut tx = state.pool.begin().await.map_err(db_err)?;
+    sqlx::query(
+        "UPDATE ca_signing_keys SET status = 'retired', retired_at = ? WHERE status = 'active'",
+    )
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO ca_signing_keys (kid, alg, status, private_pem, public_jwk_json, created_at)
+        VALUES (?, ?, 'active', ?, ?, ?)
+        "#,
+    )
+    .bind(&kp.kid)
+    .bind(kp.alg.as_str())
+    .bind(&kp.private_pem)
+    .bind(&jwk_json)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.signing_key_rotated",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "new_kid": kp.kid, "alg": kp.alg.as_str() }),
+    )
+    .await;
+
+    Ok(Json(SigningKeyView {
+        kid: kp.kid,
+        alg: kp.alg.as_str().to_string(),
+        status: "active".into(),
+        public_jwk: kp.public_jwk,
+        created_at: now,
+        retired_at: None,
+    }))
+}
+
+pub async fn admin_revoke_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kid): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM ca_signing_keys WHERE kid = ?")
+            .bind(&kid)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_err)?;
+    let Some(st) = status else {
+        return Err(ApiError(AuthError::NotFound("Signing key not found".into())));
+    };
+    if st == "active" {
+        return Err(ApiError(AuthError::Conflict(
+            "不能直接吊销当前活跃签名密钥，请先执行密钥轮换使其退居 retired 状态".into(),
+        )));
+    }
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE ca_signing_keys SET status = 'revoked', retired_at = COALESCE(retired_at, ?) WHERE kid = ?",
+    )
+    .bind(&now)
+    .bind(&kid)
+    .execute(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    write_audit_log(
+        &state.pool,
+        "admin.signing_key_revoked",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "kid": kid }),
+    )
+    .await;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- LDAP / AD Federation Configuration ---
+
+pub async fn admin_get_ldap_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LdapAuthPublicView>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let cfg = state.ldap_config.read().await;
+    Ok(Json(LdapAuthPublicView::from(&*cfg)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateLdapPayload {
+    pub enabled: bool,
+    pub url: String,
+    pub base_dn: String,
+    pub search_pattern: String,
+    pub manager_dn: String,
+    pub manager_password: Option<String>,
+    #[serde(default)]
+    pub clear_manager_password: bool,
+    pub default_role: String,
+    #[serde(default)]
+    pub admin_group_dn: String,
+    #[serde(default)]
+    pub default_org_id: String,
+    #[serde(default)]
+    pub skip_tls_verify: bool,
+}
+
+pub async fn admin_update_ldap_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateLdapPayload>,
+) -> Result<Json<LdapAuthPublicView>, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let ip = extract_client_ip(&headers);
+
+    let prev = state.ldap_config.read().await.clone();
+    let manager_password = if payload.clear_manager_password {
+        String::new()
+    } else if let Some(pw) = payload.manager_password.filter(|s| !s.is_empty()) {
+        pw
+    } else {
+        prev.manager_password
+    };
+
+    let next = LdapAuthConfig {
+        enabled: payload.enabled,
+        url: payload.url.trim().to_string(),
+        base_dn: payload.base_dn.trim().to_string(),
+        search_pattern: payload.search_pattern.trim().to_string(),
+        manager_dn: payload.manager_dn.trim().to_string(),
+        manager_password,
+        default_role: if payload.default_role.trim().is_empty() {
+            "viewer".into()
+        } else {
+            payload.default_role.trim().to_string()
+        },
+        admin_group_dn: payload.admin_group_dn.trim().to_string(),
+        default_org_id: if payload.default_org_id.trim().is_empty() {
+            "org-cangling".into()
+        } else {
+            payload.default_org_id.trim().to_string()
+        },
+        skip_tls_verify: payload.skip_tls_verify,
+    };
+    next.validate()?;
+
+    save_json_setting(&state.pool, SETTING_LDAP_CONFIG, &next).await?;
+    *state.ldap_config.write().await = next.clone();
+
+    write_audit_log(
+        &state.pool,
+        "admin.ldap_updated",
+        admin.id.as_deref(),
+        &admin.name,
+        None,
+        &ip,
+        "success",
+        json!({ "enabled": next.enabled, "url": next.url }),
+    )
+    .await;
+
+    Ok(Json(LdapAuthPublicView::from(&next)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestLdapPayload {
+    pub url: Option<String>,
+    pub base_dn: Option<String>,
+    pub search_pattern: Option<String>,
+    pub manager_dn: Option<String>,
+    pub manager_password: Option<String>,
+    pub skip_tls_verify: Option<bool>,
+    pub test_username: Option<String>,
+}
+
+pub async fn admin_test_ldap_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<TestLdapPayload>,
+) -> Result<Json<LdapTestResult>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let stored = state.ldap_config.read().await.clone();
+    let probe_cfg = LdapAuthConfig {
+        enabled: true,
+        url: payload.url.unwrap_or(stored.url),
+        base_dn: payload.base_dn.unwrap_or(stored.base_dn),
+        search_pattern: payload.search_pattern.unwrap_or(stored.search_pattern),
+        manager_dn: payload.manager_dn.unwrap_or(stored.manager_dn),
+        manager_password: payload
+            .manager_password
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stored.manager_password),
+        default_role: stored.default_role,
+        admin_group_dn: stored.admin_group_dn,
+        default_org_id: stored.default_org_id,
+        skip_tls_verify: payload.skip_tls_verify.unwrap_or(stored.skip_tls_verify),
+    };
+    let res = test_ldap_connection(&probe_cfg, payload.test_username.as_deref()).await?;
+    Ok(Json(res))
+}
+
+// --- Active SSO Sessions & Audit Logs ---
+
+pub async fn admin_list_sessions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SsoSessionView>>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let current_sid = resolve_sso_session(&state, &headers)
+        .await?
+        .map(|s| s.session_id);
+    let now_ts = Utc::now().timestamp();
+    let rows = sqlx::query(
+        r#"
+        SELECT s.id, s.user_id, COALESCE(u.username, s.user_id) AS username,
+               s.amr, s.ip_addr, s.user_agent, s.auth_time, s.expires_at, s.last_active_at, s.created_at
+        FROM ca_sso_sessions s
+        LEFT JOIN ca_users u ON u.id = s.user_id
+        WHERE s.expires_at > ?
+        ORDER BY s.last_active_at DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(now_ts)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_err)?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| {
+                let id: String = r.get("id");
+                let is_current = current_sid.as_deref() == Some(id.as_str());
+                SsoSessionView {
+                    id,
+                    user_id: r.get("user_id"),
+                    username: r.get("username"),
+                    amr: r.get("amr"),
+                    ip_addr: r.get("ip_addr"),
+                    user_agent: r.get("user_agent"),
+                    auth_time: r.get("auth_time"),
+                    expires_at: r.get("expires_at"),
+                    last_active_at: r.get("last_active_at"),
+                    is_current,
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect(),
+    ))
+}
+
+pub async fn admin_revoke_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    sqlx::query("DELETE FROM ca_sso_sessions WHERE id = ?")
+        .bind(&session_id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditQuery {
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PaginatedAuditLogs {
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub items: Vec<AuditLogView>,
+}
+
+pub async fn admin_list_audit_logs_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<PaginatedAuditLogs>, ApiError> {
+    let _admin = require_admin(&state, &headers).await?;
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(20).clamp(5, 100);
+    let offset = (page - 1) * page_size;
+    let outcome_filter = q
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "success" | "failure" | "denied"));
+
+    let (total, rows) = if let Some(outcome) = outcome_filter {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ca_audit_logs WHERE outcome = ?")
+                .bind(outcome)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(db_err)?;
+        let rows = sqlx::query(
+            "SELECT * FROM ca_audit_logs WHERE outcome = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(outcome)
+        .bind(page_size)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_err)?;
+        (total, rows)
+    } else {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ca_audit_logs")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(db_err)?;
+        let rows =
+            sqlx::query("SELECT * FROM ca_audit_logs ORDER BY id DESC LIMIT ? OFFSET ?")
+                .bind(page_size)
+                .bind(offset)
+                .fetch_all(&state.pool)
+                .await
+                .map_err(db_err)?;
+        (total, rows)
+    };
+
+    let items = rows
+        .into_iter()
+        .map(|r| {
+            let detail_raw: String = r.get("detail_json");
+            AuditLogView {
+                id: r.get("id"),
+                event_type: r.get("event_type"),
+                actor_id: r.get("actor_id"),
+                actor_name: r.get("actor_name"),
+                client_id: r.get("client_id"),
+                ip_addr: r.get("ip_addr"),
+                outcome: r.get("outcome"),
+                detail: serde_json::from_str(&detail_raw).unwrap_or_else(|_| json!({})),
+                created_at: r.get("created_at"),
+            }
+        })
+        .collect();
+
+    Ok(Json(PaginatedAuditLogs {
+        total,
+        page,
+        page_size,
+        items,
+    }))
+}

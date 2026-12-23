@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>苍灵统一认证中心 · Cangling Auth</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <a class="brand" href="/">
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path d="M24.485 7.515A12 12 0 1 0 24.485 24.485" stroke="currentColor" stroke-width="2.5" stroke-linecap="square"/>
+          <path d="M16 9.5L22.5 16L16 22.5L9.5 16Z" stroke="#299764" stroke-width="2.1"/>
+          <rect x="14.2" y="14.2" width="3.6" height="3.6" transform="rotate(45 16 16)" fill="#299764"/>
+          <circle cx="25.5" cy="16" r="2.2" fill="#299764"/>
+        </svg>
+        <span>苍灵统一认证中心</span>
+      </a>
+      <span class="ver-chip" id="hdr-version">v0.1.0</span>
+      <span class="issuer-chip" id="hdr-issuer">OIDC 1.0 · OAuth 2.1</span>
+    </div>
+    <div class="topbar-right">
+      <button class="btn btn-sm" id="btn-theme" type="button" title="切换深色/浅色主题">深色</button>
+      <span class="badge badge-ok hidden" id="hdr-user-badge"></span>
+      <button class="btn btn-sm hidden" id="btn-logout" type="button">退出</button>
+    </div>
+  </header>
+
+  <!-- Mode 1: Hosted SSO Login -->
+  <main id="view-login" class="auth-viewport hidden">
+    <section class="auth-card">
+      <div class="auth-card-head">
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path d="M24.485 7.515A12 12 0 1 0 24.485 24.485" stroke="currentColor" stroke-width="2.5" stroke-linecap="square"/>
+          <path d="M16 9.5L22.5 16L16 22.5L9.5 16Z" stroke="#299764" stroke-width="2.1"/>
+          <rect x="14.2" y="14.2" width="3.6" height="3.6" transform="rotate(45 16 16)" fill="#299764"/>
+          <circle cx="25.5" cy="16" r="2.2" fill="#299764"/>
+        </svg>
+        <div>
+          <h1 class="auth-card-title">统一身份登录</h1>
+          <div class="auth-card-sub" id="login-subtitle">OpenID Connect 1.0 &amp; OAuth 2.1 单点登录</div>
+        </div>
+      </div>
+      <div id="login-alert" class="alert-box alert-error hidden"></div>
+      <form id="form-login" style="display:flex;flex-direction:column;gap:13px;">
+        <div class="field">
+          <label for="inp-login-user">用户名或邮箱</label>
+          <input id="inp-login-user" class="input" type="text" autocomplete="username" required placeholder="输入本地账号或企业目录账号" />
+        </div>
+        <div class="field">
+          <label for="inp-login-pwd">登录密码</label>
+          <input id="inp-login-pwd" class="input" type="password" autocomplete="current-password" required placeholder="输入密码" />
+        </div>
+        <button class="btn btn-primary" id="btn-login-submit" type="submit" style="height:36px;margin-top:4px;">登录并继续</button>
+      </form>
+      <div style="margin-top:14px;padding-top:11px;border-top:1px solid var(--line);display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-3);">
+        <span id="login-source-hint">支持本地 SQLite 账号认证</span>
+        <a href="/.well-known/openid-configuration" target="_blank" style="color:var(--ink-2);text-decoration:none;" class="mono">Discovery JSON</a>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mode 2: Hosted OAuth 2.1 User Consent -->
+  <main id="view-consent" class="auth-viewport hidden">
+    <section class="auth-card" style="max-width:460px;">
+      <div class="auth-card-head">
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path d="M24.485 7.515A12 12 0 1 0 24.485 24.485" stroke="currentColor" stroke-width="2.5" stroke-linecap="square"/>
+          <path d="M16 9.5L22.5 16L16 22.5L9.5 16Z" stroke="#299764" stroke-width="2.1"/>
+          <rect x="14.2" y="14.2" width="3.6" height="3.6" transform="rotate(45 16 16)" fill="#299764"/>
+          <circle cx="25.5" cy="16" r="2.2" fill="#299764"/>
+        </svg>
+        <div>
+          <h1 class="auth-card-title" id="consent-client-name">应用请求访问授权</h1>
+          <div class="auth-card-sub mono" id="consent-redirect-host"></div>
+        </div>
+      </div>
+      <div id="consent-alert" class="alert-box alert-error hidden"></div>
+      <div style="font-size:12.8px;color:var(--ink-2);display:flex;justify-content:space-between;align-items:center;">
+        <span>当前身份：<strong id="consent-username" style="color:var(--ink);"></strong></span>
+        <button class="btn btn-sm" id="btn-consent-switch-user" type="button">切换账号</button>
+      </div>
+      <ul class="scope-list" id="consent-scope-list"></ul>
+      <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--ink-2);margin-bottom:16px;cursor:pointer;">
+        <input type="checkbox" id="chk-consent-remember" checked />
+        <span>记住对该应用的本次权限授权</span>
+      </label>
+      <div style="display:flex;gap:10px;justify-content:flex-end;">
+        <button class="btn" id="btn-consent-deny" type="button" style="flex:1;height:35px;">拒绝</button>
+        <button class="btn btn-primary" id="btn-consent-approve" type="button" style="flex:1.4;height:35px;">同意并授权</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mode 3: Admin & Self-Service Console -->
+  <div id="view-console" class="console-shell hidden">
+    <aside class="nav-rail">
+      <div id="nav-admin-section">
+        <div class="nav-group-label">管理控制台</div>
+        <button class="nav-item active" data-tab="overview" type="button">概览与协议端点</button>
+        <button class="nav-item" data-tab="users" type="button">用户与组织</button>
+        <button class="nav-item" data-tab="roles" type="button">角色与权限域</button>
+        <button class="nav-item" data-tab="clients" type="button">应用客户端 &amp; DCR</button>
+        <button class="nav-item" data-tab="ldap" type="button">LDAP 联合认证</button>
+        <button class="nav-item" data-tab="keys" type="button">签名密钥 (JWKS)</button>
+        <button class="nav-item" data-tab="audit" type="button">会话与安全审计</button>
+      </div>
+      <div class="nav-group-label">联调与个人</div>
+      <button class="nav-item" data-tab="sandbox" type="button">PKCE 协议沙箱</button>
+      <button class="nav-item" data-tab="account" type="button">个人中心</button>
+    </aside>
+
+    <main class="main-stage">
+      <div class="stage-inner" id="stage-content"></div>
+    </main>
+  </div>
+
+  <!-- Custom Reusable Modal Dialog -->
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="modal-title">提示</h3>
+        <button class="btn btn-sm" id="modal-close-x" type="button">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot" id="modal-foot"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
