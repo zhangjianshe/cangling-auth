@@ -38,13 +38,25 @@
     return d.toLocaleString('zh-CN', { hour12: false });
   }
 
+  const BASE_PATH = (() => {
+    const p = window.location.pathname || '';
+    if (p === '/auth' || p.startsWith('/auth/')) return '/auth';
+    return '';
+  })();
+
+  function withBase(path) {
+    if (!BASE_PATH || typeof path !== 'string' || !path.startsWith('/')) return path;
+    if (path === BASE_PATH || path.startsWith(BASE_PATH + '/')) return path;
+    return BASE_PATH + path;
+  }
+
   async function apiFetch(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
     if (opts.json !== undefined) {
       headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(opts.json);
     }
-    const resp = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
+    const resp = await fetch(withBase(path), Object.assign({ credentials: 'same-origin' }, opts, { headers }));
     if (resp.status === 204) return null;
     const text = await resp.text();
     let data = null;
@@ -257,7 +269,7 @@
     const oauthErr = params.get('error');
     if ((code || oauthErr) && st && st.startsWith('ca_sbx_')) {
       await finishSandboxCallback(params);
-      window.history.replaceState({}, '', '/');
+      window.history.replaceState({}, '', `${BASE_PATH}/`);
       if (state.me && state.me.authenticated) {
         state.activeTab = 'sandbox';
         enterConsole();
@@ -267,7 +279,7 @@
 
     if (view === 'consent') {
       if (!state.me || !state.me.authenticated) {
-        const ret = '/oauth2/authorize?' + params.toString().replace(/(^|&)view=consent(&|$)/, '$1').replace(/^&|&$/g, '');
+        const ret = withBase('/oauth2/authorize?') + params.toString().replace(/(^|&)view=consent(&|$)/, '$1').replace(/^&|&$/g, '');
         showLoginView(ret, params.get('login_hint'));
         return;
       }
@@ -321,7 +333,7 @@
     if (loginHint) {
       document.getElementById('inp-login-user').value = loginHint;
     }
-    if (returnTo && returnTo.startsWith('/oauth2/authorize')) {
+    if (returnTo && (returnTo.startsWith('/oauth2/authorize') || returnTo.startsWith('/auth/oauth2/authorize'))) {
       document.getElementById('login-subtitle').textContent = '完成身份认证以继续应用 OAuth 2.1 授权';
     }
 
@@ -347,10 +359,10 @@
         document.getElementById('inp-login-pwd').value = '';
         updateHeaderAuth();
         if (returnTo && returnTo.startsWith('/')) {
-          window.location.href = returnTo;
+          window.location.href = withBase(returnTo);
           return;
         }
-        window.history.replaceState({}, '', '/');
+        window.history.replaceState({}, '', `${BASE_PATH}/`);
         enterConsole();
       } catch (err) {
         alertEl.className = 'alert-box alert-error';
@@ -414,7 +426,7 @@
         await apiFetch('/api/v1/auth/logout', { method: 'POST' });
         state.me = { authenticated: false };
         updateHeaderAuth();
-        showLoginView(`/oauth2/authorize?${qs}`);
+        showLoginView(withBase(`/oauth2/authorize?${qs}`));
       };
     } catch (err) {
       alertEl.textContent = err.message;
@@ -2265,7 +2277,7 @@
           </div>
         </div>
         <div style="font-size:12.5px;color:var(--ink-2);margin-bottom:12px;">
-          说明：轮换新密钥后，原 <span class="mono">active</span> 密钥自动退居 <span class="mono">retired</span> 状态——停止签发新令牌，但仍保留在 <a href="/oauth2/jwks" target="_blank" class="mono" style="color:var(--brand);">/oauth2/jwks</a> 公钥集中供存量未过期令牌平滑验签；确认存量令牌全部过期后可手动吊销移除。
+          说明：轮换新密钥后，原 <span class="mono">active</span> 密钥自动退居 <span class="mono">retired</span> 状态——停止签发新令牌，但仍保留在 <a href="${withBase('/oauth2/jwks')}" target="_blank" class="mono" style="color:var(--brand);">/oauth2/jwks</a> 公钥集中供存量未过期令牌平滑验签；确认存量令牌全部过期后可手动吊销移除。
         </div>
         <div class="table-wrap">
           <table class="anat-table">
@@ -2489,7 +2501,7 @@
         redirect_uri: tx.redirect_uri,
         code_verifier: tx.verifier,
       });
-      const resp = await fetch('/oauth2/token', {
+      const resp = await fetch(withBase('/oauth2/token'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body,
@@ -2499,7 +2511,7 @@
         state.sandboxResult = tokenJson;
         return;
       }
-      const uResp = await fetch('/oauth2/userinfo', {
+      const uResp = await fetch(withBase('/oauth2/userinfo'), {
         headers: { Authorization: `Bearer ${tokenJson.access_token}` },
       });
       const userinfo = await uResp.json();
@@ -2515,7 +2527,7 @@
   }
 
   async function renderPkceSandbox(stage) {
-    const redirectUri = `${window.location.origin}/`;
+    const redirectUri = `${window.location.origin}${BASE_PATH}/`;
     const res = state.sandboxResult;
     let resultHtml = `<div style="color:var(--ink-2);font-size:13px;">点击右上角「发起真实 PKCE S256 授权流程」，浏览器将通过 WebCrypto 生成 <span class="mono">code_verifier</span> 与 <span class="mono">S256 code_challenge</span>，完整执行重定向授权同意、单次授权码兑换、ID Token 解码与 <span class="mono">/oauth2/userinfo</span> 拉取。</div>`;
 
@@ -2590,7 +2602,7 @@
         code_challenge_method: 'S256',
         prompt: 'consent',
       });
-      window.location.href = `/oauth2/authorize?${qs.toString()}`;
+      window.location.href = withBase(`/oauth2/authorize?${qs.toString()}`);
     };
 
     const btnRef = document.getElementById('btn-sbx-refresh');
@@ -2603,7 +2615,7 @@
             client_id: 'cangling-pkce-sandbox',
             refresh_token: res.tokens.refresh_token,
           });
-          const r = await fetch('/oauth2/token', {
+          const r = await fetch(withBase('/oauth2/token'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body,

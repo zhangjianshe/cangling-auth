@@ -11,7 +11,7 @@ use auth_core::{
 };
 use axum::{
     Form, Json,
-    extract::{Query, State},
+    extract::{OriginalUri, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
@@ -27,8 +27,8 @@ use crate::{
     db::{SETTING_DCR_POLICY, db_err, get_json_setting, load_user_with_claims, write_audit_log},
     state::{
         ActiveSsoSession, ApiError, AppState, SSO_COOKIE_NAME, build_sso_clear_cookie,
-        extract_bearer_token, extract_client_ip, extract_cookie, require_admin,
-        resolve_sso_session, verify_local_access_token,
+        extract_bearer_token, extract_client_ip, extract_cookie, extract_mount_prefix,
+        require_admin, resolve_sso_session, verify_local_access_token,
     },
 };
 
@@ -391,9 +391,11 @@ async fn validate_authorize_params(
 /// `GET /oauth2/authorize`
 pub async fn authorize_handler(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Query(q): Query<AuthorizeQuery>,
 ) -> Result<Response, ApiError> {
+    let mount_prefix = extract_mount_prefix(&headers, orig_uri.path());
     let validated = match validate_authorize_params(&state, &q).await? {
         Ok(v) => v,
         Err(redirect_resp) => return Ok(redirect_resp),
@@ -442,7 +444,7 @@ pub async fn authorize_handler(
             };
         }
         let authorize_qs = serde_urlencoded::to_string(&next_q).unwrap_or_default();
-        let return_to = format!("/oauth2/authorize?{authorize_qs}");
+        let return_to = format!("{mount_prefix}/oauth2/authorize?{authorize_qs}");
         let mut login_url = Url::parse("http://local/").expect("static url");
         login_url
             .query_pairs_mut()
@@ -451,7 +453,10 @@ pub async fn authorize_handler(
         if let Some(ref hint) = q.login_hint {
             login_url.query_pairs_mut().append_pair("login_hint", hint);
         }
-        let rel = format!("/?{}", login_url.query().unwrap_or("view=login"));
+        let rel = format!(
+            "{mount_prefix}/?{}",
+            login_url.query().unwrap_or("view=login")
+        );
         return Ok(Redirect::to(&rel).into_response());
     }
 
@@ -485,7 +490,7 @@ pub async fn authorize_handler(
     }
 
     let consent_qs = serde_urlencoded::to_string(&q).unwrap_or_default();
-    let rel = format!("/?view=consent&{consent_qs}");
+    let rel = format!("{mount_prefix}/?view=consent&{consent_qs}");
     Ok(Redirect::to(&rel).into_response())
 }
 
@@ -1911,23 +1916,28 @@ pub async fn revoke_handler(
 /// `GET|POST /oauth2/logout` (OIDC RP-Initiated Logout 1.0)
 pub async fn rp_logout_get_handler(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Query(q): Query<LogoutQuery>,
 ) -> Result<Response, ApiError> {
-    perform_rp_logout(&state, &headers, q).await
+    let prefix = extract_mount_prefix(&headers, orig_uri.path());
+    perform_rp_logout(&state, &headers, &prefix, q).await
 }
 
 pub async fn rp_logout_post_handler(
     State(state): State<AppState>,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
     Form(q): Form<LogoutQuery>,
 ) -> Result<Response, ApiError> {
-    perform_rp_logout(&state, &headers, q).await
+    let prefix = extract_mount_prefix(&headers, orig_uri.path());
+    perform_rp_logout(&state, &headers, &prefix, q).await
 }
 
 async fn perform_rp_logout(
     state: &AppState,
     headers: &HeaderMap,
+    mount_prefix: &str,
     q: LogoutQuery,
 ) -> Result<Response, ApiError> {
     let ip = extract_client_ip(headers);
@@ -1957,7 +1967,7 @@ async fn perform_rp_logout(
         }
     }
 
-    let mut redirect_target = "/?view=login&logged_out=1".to_string();
+    let mut redirect_target = format!("{mount_prefix}/?view=login&logged_out=1");
     if let (Some(post_uri), Some(cid)) = (
         q.post_logout_redirect_uri.as_deref(),
         verified_client_id.as_deref(),

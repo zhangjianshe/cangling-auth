@@ -111,6 +111,23 @@ pub fn extract_client_ip(headers: &HeaderMap) -> String {
     "127.0.0.1".to_string()
 }
 
+pub fn extract_mount_prefix(headers: &HeaderMap, original_path: &str) -> String {
+    if let Some(xfp) = headers
+        .get("x-forwarded-prefix")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        let clean = xfp.trim_matches('/');
+        if !clean.is_empty() && !clean.contains(['?', '#', '.']) {
+            return format!("/{clean}");
+        }
+    }
+    if original_path == "/auth" || original_path.starts_with("/auth/") {
+        return "/auth".to_string();
+    }
+    String::new()
+}
+
 pub fn extract_user_agent(headers: &HeaderMap) -> String {
     headers
         .get(header::USER_AGENT)

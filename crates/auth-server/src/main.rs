@@ -97,7 +97,7 @@ enum Commands {
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::permissive();
 
-    Router::new()
+    let core_routes = Router::new()
         // Health
         .route("/health", get(api::health_handler))
         // OIDC Discovery 1.0 & RFC 8414 OAuth Server Metadata & JWKS
@@ -267,7 +267,17 @@ pub fn build_router(state: AppState) -> Router {
             get(api::admin_list_audit_logs_handler),
         )
         // Static Embedded Web Console fallback
-        .fallback(serve_embedded_web)
+        .fallback(serve_embedded_web);
+
+    // Serve identically at both `/` (standalone `https://auth.cangling.cn`)
+    // and `/auth/...` (reverse-proxied under `https://catalog.cangling.cn/auth/`).
+    Router::new()
+        .route(
+            "/auth",
+            get(|| async { axum::response::Redirect::permanent("/auth/") }),
+        )
+        .nest("/auth", core_routes.clone())
+        .merge(core_routes)
         .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
