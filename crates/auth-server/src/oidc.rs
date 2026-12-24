@@ -1972,16 +1972,26 @@ async fn perform_rp_logout(
         q.post_logout_redirect_uri.as_deref(),
         verified_client_id.as_deref(),
     ) && let Some(client) = load_client(&state.pool, cid).await?
-        && client
-            .post_logout_redirect_uris
-            .iter()
-            .any(|u| u == post_uri)
         && let Ok(mut parsed) = Url::parse(post_uri)
     {
-        if let Some(ref st) = q.state {
-            parsed.query_pairs_mut().append_pair("state", st);
+        let explicit_match = client
+            .post_logout_redirect_uris
+            .iter()
+            .any(|u| u == post_uri);
+        let registered_origin_root_match = (parsed.path() == "/" || parsed.path().is_empty())
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && client.redirect_uris.iter().any(|ru| {
+                Url::parse(ru)
+                    .ok()
+                    .is_some_and(|r| r.origin() == parsed.origin())
+            });
+        if explicit_match || registered_origin_root_match {
+            if let Some(ref st) = q.state {
+                parsed.query_pairs_mut().append_pair("state", st);
+            }
+            redirect_target = parsed.to_string();
         }
-        redirect_target = parsed.to_string();
     }
 
     write_audit_log(
