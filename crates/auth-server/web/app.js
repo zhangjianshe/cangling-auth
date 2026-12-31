@@ -44,6 +44,47 @@
     return '';
   })();
 
+  // 由业务系统以 window.open 弹窗发起的 OIDC 登录（约 480×640），或窄屏设备：认证页采用全幅紧凑布局
+  const IS_POPUP = (() => {
+    try {
+      return !!window.opener && window.opener !== window;
+    } catch (_) {
+      return false;
+    }
+  })();
+  let hostedViewActive = false;
+
+  function syncAuthCompact() {
+    const compact = hostedViewActive && (IS_POPUP || window.innerWidth <= 560);
+    document.body.classList.toggle('auth-compact', compact);
+  }
+
+  function setHostedView(on, title) {
+    hostedViewActive = on;
+    syncAuthCompact();
+    if (title) document.title = title;
+  }
+
+  window.addEventListener('resize', syncAuthCompact);
+
+  function describeAuthorizeReturn(returnTo) {
+    if (!returnTo) return null;
+    try {
+      const u = new URL(returnTo, window.location.origin);
+      if (!/\/oauth2\/authorize$/.test(u.pathname)) return null;
+      const clientId = u.searchParams.get('client_id') || '';
+      let host = '';
+      try {
+        host = new URL(u.searchParams.get('redirect_uri') || '').host;
+      } catch (_) {
+        host = '';
+      }
+      return host || clientId ? { clientId, host } : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function withBase(path) {
     if (!BASE_PATH || typeof path !== 'string' || !path.startsWith('/')) return path;
     if (path === BASE_PATH || path.startsWith(BASE_PATH + '/')) return path;
@@ -321,6 +362,38 @@
     document.getElementById('view-consent').classList.add('hidden');
     document.getElementById('view-console').classList.add('hidden');
     document.getElementById('view-login').classList.remove('hidden');
+    setHostedView(true, '登录 · 苍灵统一认证中心');
+
+    const clientBox = document.getElementById('login-client');
+    const clientInfo = describeAuthorizeReturn(returnTo);
+    if (clientInfo && clientBox) {
+      document.getElementById('login-client-host').textContent = clientInfo.host || clientInfo.clientId;
+      document.getElementById('login-client-id').textContent = clientInfo.clientId ? `应用 ID：${clientInfo.clientId}` : '';
+      clientBox.classList.remove('hidden');
+    } else if (clientBox) {
+      clientBox.classList.add('hidden');
+    }
+
+    const cancelBtn = document.getElementById('btn-login-cancel');
+    if (cancelBtn) {
+      cancelBtn.classList.toggle('hidden', !IS_POPUP);
+      cancelBtn.onclick = () => window.close();
+    }
+
+    const pwdInput = document.getElementById('inp-login-pwd');
+    const pwdToggle = document.getElementById('btn-login-pwd-toggle');
+    if (pwdToggle && pwdInput) {
+      pwdInput.type = 'password';
+      pwdToggle.classList.remove('is-on');
+      pwdToggle.onclick = () => {
+        const show = pwdInput.type === 'password';
+        pwdInput.type = show ? 'text' : 'password';
+        pwdToggle.classList.toggle('is-on', show);
+        pwdToggle.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+        pwdToggle.title = show ? '隐藏密码' : '显示密码';
+        pwdInput.focus();
+      };
+    }
 
     const alertEl = document.getElementById('login-alert');
     if (loggedOut) {
@@ -333,6 +406,10 @@
     if (loginHint) {
       document.getElementById('inp-login-user').value = loginHint;
     }
+    setTimeout(() => {
+      const userInp = document.getElementById('inp-login-user');
+      (userInp.value ? pwdInput : userInp).focus();
+    }, 60);
     if (returnTo && (returnTo.startsWith('/oauth2/authorize') || returnTo.startsWith('/auth/oauth2/authorize'))) {
       document.getElementById('login-subtitle').textContent = '完成身份认证以继续应用 OAuth 2.1 授权';
     }
@@ -342,7 +419,10 @@
       e.preventDefault();
       alertEl.classList.add('hidden');
       const btn = document.getElementById('btn-login-submit');
+      const idleLabel = '登录并继续';
       btn.disabled = true;
+      btn.textContent = '正在验证身份…';
+      let redirecting = false;
       try {
         const username = document.getElementById('inp-login-user').value.trim();
         const password = document.getElementById('inp-login-pwd').value;
@@ -359,6 +439,8 @@
         document.getElementById('inp-login-pwd').value = '';
         updateHeaderAuth();
         if (returnTo && returnTo.startsWith('/')) {
+          redirecting = true;
+          btn.textContent = '登录成功，正在返回应用…';
           window.location.href = withBase(returnTo);
           return;
         }
@@ -369,7 +451,10 @@
         alertEl.textContent = err.message;
         alertEl.classList.remove('hidden');
       } finally {
-        btn.disabled = false;
+        if (!redirecting) {
+          btn.disabled = false;
+          btn.textContent = idleLabel;
+        }
       }
     };
   }
@@ -379,6 +464,7 @@
     document.getElementById('view-login').classList.add('hidden');
     document.getElementById('view-console').classList.add('hidden');
     document.getElementById('view-consent').classList.remove('hidden');
+    setHostedView(true, '授权 · 苍灵统一认证中心');
 
     const authObj = {};
     for (const [k, v] of params.entries()) {
@@ -406,8 +492,13 @@
         )
         .join('');
 
+      const approveBtn = document.getElementById('btn-consent-approve');
+      const denyBtn = document.getElementById('btn-consent-deny');
       const submitDecision = async (approved) => {
         const remember = document.getElementById('chk-consent-remember').checked;
+        approveBtn.disabled = true;
+        denyBtn.disabled = true;
+        (approved ? approveBtn : denyBtn).textContent = approved ? '正在授权…' : '正在返回…';
         try {
           const res = await apiFetch('/api/v1/auth/consent-decision', {
             method: 'POST',
@@ -415,6 +506,10 @@
           });
           window.location.href = res.redirect_to;
         } catch (err) {
+          approveBtn.disabled = false;
+          denyBtn.disabled = false;
+          approveBtn.textContent = '同意并授权';
+          denyBtn.textContent = '拒绝';
           alertEl.textContent = err.message;
           alertEl.classList.remove('hidden');
         }
@@ -439,6 +534,7 @@
     document.getElementById('view-login').classList.add('hidden');
     document.getElementById('view-consent').classList.add('hidden');
     document.getElementById('view-console').classList.remove('hidden');
+    setHostedView(false, '苍灵统一认证中心 · Cangling Auth');
 
     const adminNav = document.getElementById('nav-admin-section');
     if (state.me.is_admin) {

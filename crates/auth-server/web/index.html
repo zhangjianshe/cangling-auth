@@ -44,28 +44,41 @@
           <div class="auth-card-sub" id="login-subtitle">OpenID Connect 1.0 &amp; OAuth 2.1 单点登录</div>
         </div>
       </div>
-      <div id="login-alert" class="alert-box alert-error hidden"></div>
-      <form id="form-login" style="display:flex;flex-direction:column;gap:13px;">
+      <div id="login-client" class="auth-client hidden" aria-live="polite">
+        <span class="auth-client-label">登录后将返回</span>
+        <strong class="auth-client-host mono" id="login-client-host"></strong>
+        <span class="auth-client-id mono" id="login-client-id"></span>
+      </div>
+      <div id="login-alert" class="alert-box alert-error hidden" role="alert"></div>
+      <form id="form-login" class="auth-form">
         <div class="field">
           <label for="inp-login-user">用户名或邮箱</label>
-          <input id="inp-login-user" class="input" type="text" autocomplete="username" required placeholder="输入本地账号或企业目录账号" />
+          <input id="inp-login-user" class="input auth-input" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required placeholder="输入本地账号或企业目录账号" />
         </div>
         <div class="field">
           <label for="inp-login-pwd">登录密码</label>
-          <input id="inp-login-pwd" class="input" type="password" autocomplete="current-password" required placeholder="输入密码" />
+          <div class="pwd-wrap">
+            <input id="inp-login-pwd" class="input auth-input" type="password" autocomplete="current-password" required placeholder="输入密码" />
+            <button type="button" class="pwd-toggle" id="btn-login-pwd-toggle" aria-label="显示密码" title="显示密码">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8Z" /><circle cx="8" cy="8" r="2" /></svg>
+            </button>
+          </div>
         </div>
-        <button class="btn btn-primary" id="btn-login-submit" type="submit" style="height:36px;margin-top:4px;">登录并继续</button>
+        <div class="auth-actions">
+          <button class="btn auth-btn hidden" id="btn-login-cancel" type="button">取消</button>
+          <button class="btn btn-primary auth-btn auth-btn-main" id="btn-login-submit" type="submit">登录并继续</button>
+        </div>
       </form>
-      <div style="margin-top:14px;padding-top:11px;border-top:1px solid var(--line);display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-3);">
+      <div class="auth-card-foot">
         <span id="login-source-hint">支持本地 SQLite 账号认证</span>
-        <a href=".well-known/openid-configuration" target="_blank" style="color:var(--ink-2);text-decoration:none;" class="mono">Discovery JSON</a>
+        <a href=".well-known/openid-configuration" target="_blank" rel="noopener" class="mono">Discovery JSON</a>
       </div>
     </section>
   </main>
 
   <!-- Mode 2: Hosted OAuth 2.1 User Consent -->
   <main id="view-consent" class="auth-viewport hidden">
-    <section class="auth-card" style="max-width:460px;">
+    <section class="auth-card auth-card-consent">
       <div class="auth-card-head">
         <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
           <path d="M24.485 7.515A12 12 0 1 0 24.485 24.485" stroke="currentColor" stroke-width="2.5" stroke-linecap="square"/>
@@ -78,19 +91,20 @@
           <div class="auth-card-sub mono" id="consent-redirect-host"></div>
         </div>
       </div>
-      <div id="consent-alert" class="alert-box alert-error hidden"></div>
-      <div style="font-size:12.8px;color:var(--ink-2);display:flex;justify-content:space-between;align-items:center;">
-        <span>当前身份：<strong id="consent-username" style="color:var(--ink);"></strong></span>
+      <div id="consent-alert" class="alert-box alert-error hidden" role="alert"></div>
+      <div class="consent-identity">
+        <span class="consent-identity-text">当前身份：<strong id="consent-username"></strong></span>
         <button class="btn btn-sm" id="btn-consent-switch-user" type="button">切换账号</button>
       </div>
+      <div class="consent-scope-title">该应用将获得以下权限</div>
       <ul class="scope-list" id="consent-scope-list"></ul>
-      <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--ink-2);margin-bottom:16px;cursor:pointer;">
+      <label class="consent-remember">
         <input type="checkbox" id="chk-consent-remember" checked />
         <span>记住对该应用的本次权限授权</span>
       </label>
-      <div style="display:flex;gap:10px;justify-content:flex-end;">
-        <button class="btn" id="btn-consent-deny" type="button" style="flex:1;height:35px;">拒绝</button>
-        <button class="btn btn-primary" id="btn-consent-approve" type="button" style="flex:1.4;height:35px;">同意并授权</button>
+      <div class="auth-actions consent-actions">
+        <button class="btn auth-btn" id="btn-consent-deny" type="button">拒绝</button>
+        <button class="btn btn-primary auth-btn auth-btn-main" id="btn-consent-approve" type="button">同意并授权</button>
       </div>
     </section>
   </main>

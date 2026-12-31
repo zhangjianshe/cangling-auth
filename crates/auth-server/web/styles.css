@@ -575,6 +575,237 @@ table.anat-table tr:last-child td {
   border-bottom: none;
 }
 
+/* ---------- Hosted 登录 / 授权卡片细节 ---------- */
+.auth-card-consent {
+  max-width: 460px;
+}
+
+.auth-client {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  column-gap: 8px;
+  row-gap: 2px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--anat-card-line);
+  background: var(--panel-alt);
+  font-size: 12.5px;
+}
+
+.auth-client-label {
+  color: var(--ink-3);
+}
+
+.auth-client-host {
+  color: var(--ink);
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-client-id {
+  grid-column: 2;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-input {
+  height: 38px;
+  font-size: 14px;
+}
+
+.pwd-wrap {
+  position: relative;
+}
+
+.pwd-wrap .auth-input {
+  padding-right: 40px;
+}
+
+.pwd-toggle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 38px;
+  height: 38px;
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pwd-toggle:hover,
+.pwd-toggle.is-on {
+  color: var(--brand);
+}
+
+.auth-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.auth-btn {
+  flex: 1;
+  height: 38px;
+  font-size: 13.5px;
+}
+
+.auth-btn-main {
+  flex: 1.6;
+}
+
+.auth-btn:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+.auth-card-foot {
+  margin-top: 16px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.auth-card-foot a {
+  color: var(--ink-2);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.auth-card-foot a:hover {
+  color: var(--brand);
+}
+
+.consent-identity {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.8px;
+  color: var(--ink-2);
+}
+
+.consent-identity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.consent-identity strong {
+  color: var(--ink);
+}
+
+.consent-scope-title {
+  margin-top: 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.scope-list {
+  margin-top: 6px;
+}
+
+.consent-remember {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 16px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+/* ---------- 弹窗 / 窄窗口认证模式（OIDC popup ≈ 480×640） ---------- */
+body.auth-compact .topbar {
+  display: none;
+}
+
+body.auth-compact .auth-viewport {
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 0;
+  align-items: stretch;
+}
+
+body.auth-compact .auth-card,
+body.auth-compact .auth-card-consent {
+  max-width: none;
+  min-height: 100vh;
+  min-height: 100dvh;
+  border: none;
+  padding: 26px 24px 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+body.auth-compact .auth-card-head {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+}
+
+body.auth-compact .auth-card-head svg {
+  width: 38px;
+  height: 38px;
+}
+
+body.auth-compact .auth-card-title {
+  font-size: 19px;
+}
+
+body.auth-compact .auth-card-foot {
+  margin-top: auto;
+}
+
+body.auth-compact .auth-form {
+  margin-bottom: 18px;
+}
+
+body.auth-compact .scope-list {
+  max-height: 38vh;
+  overflow-y: auto;
+}
+
+body.auth-compact .consent-actions {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
+  padding: 12px 0 4px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+
+body.auth-compact .auth-card-consent .consent-remember {
+  margin-bottom: 12px;
+}
+
+@media (max-width: 560px) {
+  .ver-chip,
+  .issuer-chip {
+    display: none;
+  }
+}
+
 .alert-box {
   padding: 9px 12px;
   font-size: 12.5px;
